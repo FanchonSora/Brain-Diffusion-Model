@@ -1,7 +1,9 @@
 import torch
 import torch.nn as nn
 from diffusion_model.trainer_brats import GaussianDiffusion, Trainer
-import copy
+from diffusion_model.modules import ModalityEmbedding
+import torch.nn.functional as F
+from diffusion_model.trainer_brats import default, extract, noise_like
 
 class LatentGaussianDiffusion(GaussianDiffusion):
     def __init__(self, denoise_fn, autoencoder, latent_size, latent_depth, scale_factor=1.0, *args, **kwargs):
@@ -15,113 +17,162 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         for param in self.autoencoder.parameters():
             param.requires_grad = False
         self.autoencoder.eval()
+        
+        latent_channels = self.autoencoder.latent_channels if hasattr(self.autoencoder, 'latent_channels') else 4
+        # Add modality embedding for condition tokens
+        self.modality_emb = ModalityEmbedding(num_modalities=4, embed_dim=latent_channels)
 
     @torch.no_grad()
     def encode(self, x):
         """
         Encode input images to latent space.
-        Supports multi-channel input by encoding each channel independently and concatenating.
-        Input:  x [B, num_modalities, D, H, W]
-        Output: latent [B, num_modalities * latent_dim, d, h, w]
+        x: [B, 1, D, H, W]
         """
         self.autoencoder.eval()
-        latents = []
-        for i in range(x.shape[1]):
-            x_i = x[:, i:i+1, ...]  # [B, 1, D, H, W]
-            if hasattr(self.autoencoder, 'encode_stage_2_inputs'):
-                latent_i = self.autoencoder.encode_stage_2_inputs(x_i) * self.scale_factor
-            else:
-                z_mu, z_sigma = self.autoencoder.encode(x_i)
-                latent_i = z_mu * self.scale_factor
-            latents.append(latent_i)
-        
-        return torch.cat(latents, dim=1)
+        if hasattr(self.autoencoder, 'encode_stage_2_inputs'):
+            latent = self.autoencoder.encode_stage_2_inputs(x) * self.scale_factor
+        else:
+            z_mu, z_sigma = self.autoencoder.encode(x)
+            latent = z_mu * self.scale_factor
+        return latent
 
     @torch.no_grad()
     def decode(self, latent):
         """
         Decode latent vectors back to image space.
-        Each modality has `latent_channels` channels in the latent.
-        Input:  latent [B, num_modalities * latent_dim, d, h, w]
-        Output: images [B, num_modalities, D, H, W]
+        latent: [B, latent_channels, D, H, W]
         """
         self.autoencoder.eval()
         latent = latent / self.scale_factor
         
-        latent_channels = self.autoencoder.latent_channels if hasattr(self.autoencoder, 'latent_channels') else 4
-        
-        recons = []
-        for i in range(0, latent.shape[1], latent_channels):
-            latent_i = latent[:, i:i+latent_channels, ...]
-            if hasattr(self.autoencoder, 'decode_stage_2_outputs'):
-                recon_i = self.autoencoder.decode_stage_2_outputs(latent_i)
-            else:
-                recon_i = self.autoencoder.decode(latent_i)
-            recons.append(recon_i)
+        if hasattr(self.autoencoder, 'decode_stage_2_outputs'):
+            recon = self.autoencoder.decode_stage_2_outputs(latent)
+        else:
+            recon = self.autoencoder.decode(latent)
             
-        return torch.cat(recons, dim=1)
+        return recon
 
-    def _build_condition_with_mask(self, latent_c, avail_mask):
+    def _prepare_context(self, cond_volumes, cond_ids, cond_padding_mask):
         """
-        Concatenate the availability mask as extra spatial channels onto
-        the latent condition tensor.
+        Prepare context tokens and mask for cross-attention.
+        cond_volumes: [B, K, D, H, W]
+        cond_ids: [B, K]
+        cond_padding_mask: [B, K] boolean
+        """
+        if cond_volumes is None or cond_volumes.shape[1] == 0:
+            return None, None
+            
+        B, K, D, H, W = cond_volumes.shape
         
-        latent_c:   [B, num_modalities * latent_dim, d, h, w]
-        avail_mask:  [B, num_modalities]
-        Returns:     [B, num_modalities * latent_dim + num_modalities, d, h, w]
-        """
-        if avail_mask is None:
-            return latent_c
-        b, c, d, h, w = latent_c.shape
-        # [B, num_modalities] → [B, num_modalities, 1, 1, 1] → broadcast to [B, num_modalities, d, h, w]
-        mask_spatial = avail_mask[:, :, None, None, None].expand(-1, -1, d, h, w)
-        return torch.cat([latent_c, mask_spatial], dim=1)
+        # Encode conditions under no_grad
+        with torch.no_grad():
+            x_in = cond_volumes.view(B*K, 1, D, H, W)
+            latent_c = self.encode(x_in)  # [B*K, C_lat, d, h, w]
+            
+        _, C_lat, d, h, w = latent_c.shape
+        latent_c = latent_c.view(B, K, C_lat, d, h, w)
+        
+        # Replace -1 in cond_ids with 0 to prevent embedding out-of-bounds
+        safe_cond_ids = torch.clamp(cond_ids, min=0)
+        
+        latents_with_emb = []
+        for k in range(K):
+            latent_k = latent_c[:, k]
+            # Add embedding (requires_grad = True because modality_emb is learned)
+            latent_k_emb = self.modality_emb(latent_k, safe_cond_ids[:, k])
+            latents_with_emb.append(latent_k_emb)
+            
+        latent_c = torch.stack(latents_with_emb, dim=1) # [B, K, C_lat, d, h, w]
+        
+        # Flatten to tokens
+        # [B, K, C_lat, d, h, w] -> [B, K, C_lat, d*h*w] -> [B, K*d*h*w, C_lat]
+        latent_c_flat = latent_c.view(B, K, C_lat, -1).transpose(2, 3).contiguous()
+        latent_c_flat = latent_c_flat.view(B, K * d * h * w, C_lat)
+        
+        # Prepare context_mask
+        mask_expanded = cond_padding_mask.unsqueeze(-1).expand(B, K, d * h * w)
+        context_mask = mask_expanded.reshape(B, K * d * h * w)
+        
+        return latent_c_flat, context_mask
 
-    def forward(self, x, condition_tensors=None, avail_mask=None, *args, **kwargs):
+    def p_losses(self, x_start, t, context=None, context_mask=None, target_id=None, noise=None):
+        b, c, d, h, w = x_start.shape
+        noise = default(noise, lambda: torch.randn_like(x_start))
+
+        x_noisy = self.q_sample(x_start=x_start, t=t, noise=noise)
+        
+        # Call denoise_fn with new signature
+        x_recon = self.denoise_fn(x_noisy, t, context=context, context_mask=context_mask, target_id=target_id)
+
+        if self.loss_type == 'l1':
+            loss = (noise - x_recon).abs().mean()
+        elif self.loss_type == 'l2':
+            loss = F.mse_loss(x_recon, noise)
+        else:
+            raise NotImplementedError()
+
+        return loss
+
+    def forward(self, target_volume, target_id, cond_volumes=None, cond_ids=None, cond_padding_mask=None, *args, **kwargs):
         """
         Training forward pass.
-        x:                 [B, 4, D, H, W]  — all 4 modalities (ground truth)
-        condition_tensors: [B, 4, D, H, W]  — masked modalities (missing ones zeroed)
-        avail_mask:        [B, 4]            — 1=available, 0=missing
+        target_volume: [B, 1, D, H, W]
+        target_id: [B]
+        cond_volumes: [B, K, D, H, W]
+        cond_ids: [B, K]
+        cond_padding_mask: [B, K]
         """
         with torch.no_grad():
-            # Encode target (all modalities)
-            latent_x = self.encode(x)
+            latent_x = self.encode(target_volume)
             
-            # Encode condition (masked modalities)
-            if self.with_condition and condition_tensors is not None:
-                latent_c = self.encode(condition_tensors)
-                latent_c = self._build_condition_with_mask(latent_c, avail_mask)
-            else:
-                latent_c = None
-                
         b, c, d, h, w = latent_x.shape
         device = latent_x.device
         assert h == self.latent_size and w == self.latent_size, \
             f'height and width of latent must be {self.latent_size}, but now h={h} and w={w}'
         
+        # Prepare context (modality embedding allows gradients)
+        context, context_mask = self._prepare_context(cond_volumes, cond_ids, cond_padding_mask)
+        
         t = torch.randint(0, self.num_timesteps, (b,), device=device).long()
-        return self.p_losses(latent_x, t, condition_tensors=latent_c, *args, **kwargs)
+        return self.p_losses(latent_x, t, context=context, context_mask=context_mask, target_id=target_id, *args, **kwargs)
+
+    def p_mean_variance(self, x, t, context=None, context_mask=None, target_id=None, clip_denoised=True):
+        noise_pred = self.denoise_fn(x, t, context=context, context_mask=context_mask, target_id=target_id)
+        x_recon = self.predict_start_from_noise(x, t=t, noise=noise_pred)
+
+        if clip_denoised:
+            x_recon.clamp_(-1., 1.)
+
+        model_mean, posterior_variance, posterior_log_variance = self.q_posterior(x_start=x_recon, x_t=x, t=t)
+        return model_mean, posterior_variance, posterior_log_variance
 
     @torch.no_grad()
-    def sample(self, batch_size=2, condition_tensors=None, avail_mask=None):
+    def sample(self, batch_size=1, target_id=None, cond_volumes=None, cond_ids=None, cond_padding_mask=None):
         """
-        Inference: generate all 4 modalities given masked condition + mask.
-        condition_tensors: [B, 4, D, H, W]  — available modalities (others zeroed)
-        avail_mask:        [B, 4]            — 1=available, 0=missing
+        Inference: generate single target modality.
         """
-        # Encode conditions
-        if self.with_condition and condition_tensors is not None:
-            latent_c = self.encode(condition_tensors)
-            latent_c = self._build_condition_with_mask(latent_c, avail_mask)
-        else:
-            latent_c = None
-
+        context, context_mask = self._prepare_context(cond_volumes, cond_ids, cond_padding_mask)
+        
         latent_shape = (batch_size, self.channels, self.latent_depth, self.latent_size, self.latent_size)
         
         # Sample in latent space
-        latent_samples = self.p_sample_loop(latent_shape, condition_tensors=latent_c)
+        device = self.betas.device
+        b = batch_size
+        img = torch.randn(latent_shape, device=device)
 
-        # Decode latent → image space
-        image_samples = self.decode(latent_samples)
+        from tqdm import tqdm
+        for i in tqdm(reversed(range(0, self.num_timesteps)), desc='sampling loop time step', total=self.num_timesteps):
+            t = torch.full((b,), i, device=device, dtype=torch.long)
+            
+            # predict
+            model_mean, _, model_log_variance = self.p_mean_variance(
+                x=img, t=t, context=context, context_mask=context_mask, target_id=target_id, clip_denoised=True
+            )
+            
+            noise = noise_like(img.shape, device, False)
+            nonzero_mask = (1 - (t == 0).float()).reshape(b, *((1,) * (len(img.shape) - 1)))
+            img = model_mean + nonzero_mask * (0.5 * model_log_variance).exp() * noise
+
+        # Decode latent
+        image_samples = self.decode(img)
         return image_samples

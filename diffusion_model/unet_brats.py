@@ -1,43 +1,76 @@
+"""
+Unified U-Net for Prompt-Guided Adaptive Cross-Attention Latent Diffusion.
+
+This U-Net denoises a SINGLE target modality's latent, conditioned on:
+  - timestep (sinusoidal embedding)
+  - target_id (which modality to synthesize, via FiLM)
+  - context (condition modality tokens, via AdaptiveCrossAttention)
+
+Key differences from the old concatenation-based UNet:
+  - in_channels = latent_channels (e.g. 4), NOT 36
+  - Cross-attention replaces input concatenation for condition fusion
+  - Target modality embedding is added to timestep embedding (FiLM)
+  - AdaptiveCrossAttentionBlock in middle + output blocks
+"""
 import numpy as np
 import torch as th
 import torch.nn as nn
 import torch.nn.functional as F
-
 from .fp16_util import convert_module_to_f16, convert_module_to_f32
-from .modules import *
+from .modules import (
+    checkpoint,
+    conv_nd,
+    linear,
+    zero_module,
+    normalization,
+    timestep_embedding,
+    TimestepEmbedSequential,
+    ResBlock,
+    AttentionBlock,
+    AdaptiveCrossAttentionBlock,
+    Upsample,
+    Downsample,
+)
 
-NUM_CLASSES = 1
+NUM_MODALITIES = 4
 
-class UNetModel(nn.Module):
+class UnifiedUNetModel(nn.Module):
     """
-    The full UNet model with attention and timestep embedding.
-    :param in_channels: channels in the input Tensor.
+    Unified U-Net with Adaptive Cross-Attention for missing modality synthesis.
+
+    Architecture overview:
+      Input:  noisy target latent [B, latent_ch, D, H, W]
+      Output: predicted noise [B, latent_ch, D, H, W]
+
+    Conditioning:
+      - target_id: integer modality ID → embedded → added to time_embed (FiLM)
+      - context: [B, L, context_dim] tokens from condition modalities
+      - context_mask: [B, L] boolean mask (True = valid token)
+
+    The cross-attention is applied at the bottleneck (middle block) and at
+    decoder levels matching `attention_resolutions`, keeping VRAM usage moderate.
+
+    :param image_size: spatial resolution of the latent (e.g. 48).
+    :param in_channels: channels in the input latent (e.g. 4 from AE).
     :param model_channels: base channel count for the model.
-    :param out_channels: channels in the output Tensor.
-    :param num_res_blocks: number of residual blocks per downsample.
-    :param attention_resolutions: a collection of downsample rates at which
-        attention will take place. May be a set, list, or tuple.
-        For example, if this contains 4, then at 4x downsampling, attention
-        will be used.
-    :param dropout: the dropout probability.
-    :param channel_mult: channel multiplier for each level of the UNet.
-    :param conv_resample: if True, use learned convolutions for upsampling and
-        downsampling.
-    :param dims: determines if the signal is 1D, 2D, or 3D.
-    :param num_classes: if specified (as an int), then this model will be
-        class-conditional with `num_classes` classes.
-    :param use_checkpoint: use gradient checkpointing to reduce memory usage.
-    :param num_heads: the number of attention heads in each attention layer.
-    :param num_heads_channels: if specified, ignore num_heads and instead use
-                               a fixed channel width per attention head.
-    :param num_heads_upsample: works with num_heads to set a different number
-                               of heads for upsampling. Deprecated.
-    :param use_scale_shift_norm: use a FiLM-like conditioning mechanism.
-    :param resblock_updown: use residual blocks for up/downsampling.
-    :param use_new_attention_order: use a different attention pattern for potentially
-                                    increased efficiency.
+    :param out_channels: channels in the output (same as in_channels).
+    :param num_res_blocks: number of residual blocks per level.
+    :param attention_resolutions: downsample rates at which attention is applied.
+    :param dropout: dropout probability.
+    :param channel_mult: channel multiplier per level.
+    :param conv_resample: if True, use learned convolutions for resampling.
+    :param dims: 2D or 3D convolutions.
+    :param num_modalities: number of distinct MRI modalities for target embedding.
+    :param context_dim: feature dimension of context tokens for cross-attention.
+    :param use_checkpoint: use gradient checkpointing.
+    :param use_fp16: use float16 for the model torso.
+    :param num_heads: number of attention heads.
+    :param num_head_channels: channels per head (overrides num_heads).
+    :param use_scale_shift_norm: use FiLM-like conditioning in ResBlocks.
+    :param resblock_updown: use ResBlocks for up/downsampling.
+    :param use_cross_attention_in_output: if True, add cross-attention in output blocks.
+    :param use_gating: if True, enable Modality Importance Gating in cross-attention.
     """
-
     def __init__(
         self,
         image_size,
@@ -50,7 +83,8 @@ class UNetModel(nn.Module):
         channel_mult=(1, 2, 4, 8),
         conv_resample=True,
         dims=3,
-        num_classes=None,
+        num_modalities=NUM_MODALITIES,
+        context_dim=None,
         use_checkpoint=False,
         use_fp16=False,
         num_heads=1,
@@ -59,12 +93,14 @@ class UNetModel(nn.Module):
         use_scale_shift_norm=False,
         resblock_updown=False,
         use_new_attention_order=False,
+        use_cross_attention_in_output=True,
+        use_gating=True,
     ):
         super().__init__()
-
         if num_heads_upsample == -1:
             num_heads_upsample = num_heads
-
+        if context_dim is None:
+            context_dim = model_channels
         self.image_size = image_size
         self.in_channels = in_channels
         self.model_channels = model_channels
@@ -74,23 +110,27 @@ class UNetModel(nn.Module):
         self.dropout = dropout
         self.channel_mult = channel_mult
         self.conv_resample = conv_resample
-        self.num_classes = num_classes
+        self.num_modalities = num_modalities
+        self.context_dim = context_dim
         self.use_checkpoint = use_checkpoint
         self.dtype = th.float16 if use_fp16 else th.float32
         self.num_heads = num_heads
         self.num_head_channels = num_head_channels
         self.num_heads_upsample = num_heads_upsample
-
+        self.use_cross_attention_in_output = use_cross_attention_in_output
+        # Time embedding (sinusoidal → MLP)
         time_embed_dim = model_channels * 4
         self.time_embed = nn.Sequential(
             linear(model_channels, time_embed_dim),
             nn.SiLU(),
             linear(time_embed_dim, time_embed_dim),
         )
-
-        if self.num_classes is not None:
-            self.label_emb = nn.Embedding(num_classes, time_embed_dim)
-
+        # Target modality embedding (FiLM conditioning)
+        # Embedded target_id is added to the time embedding so every
+        # ResBlock knows which modality is being synthesized.
+        self.target_modality_emb = nn.Embedding(num_modalities, time_embed_dim)
+        nn.init.normal_(self.target_modality_emb.weight, mean=0.0, std=0.02)
+        # Input blocks (encoder path)
         ch = input_ch = int(channel_mult[0] * model_channels)
         self.input_blocks = nn.ModuleList(
             [TimestepEmbedSequential(conv_nd(dims, in_channels, ch, 3, padding=1))]
@@ -113,6 +153,7 @@ class UNetModel(nn.Module):
                 ]
                 ch = int(mult * model_channels)
                 if ds in attention_resolutions:
+                    # Self-attention only in encoder (no cross-attention)
                     layers.append(
                         AttentionBlock(
                             ch,
@@ -149,7 +190,7 @@ class UNetModel(nn.Module):
                 input_block_chans.append(ch)
                 ds *= 2
                 self._feature_size += ch
-
+        # Middle block (bottleneck) — Self-Attention + Cross-Attention
         self.middle_block = TimestepEmbedSequential(
             ResBlock(
                 ch,
@@ -159,12 +200,23 @@ class UNetModel(nn.Module):
                 use_checkpoint=use_checkpoint,
                 use_scale_shift_norm=use_scale_shift_norm,
             ),
+            # Self-attention for intra-feature spatial reasoning
             AttentionBlock(
                 ch,
                 use_checkpoint=use_checkpoint,
                 num_heads=num_heads,
                 num_head_channels=num_head_channels,
                 use_new_attention_order=use_new_attention_order,
+            ),
+            # Cross-attention for condition fusion (CORE NOVELTY)
+            AdaptiveCrossAttentionBlock(
+                channels=ch,
+                context_dim=context_dim,
+                num_heads=num_heads,
+                num_head_channels=num_head_channels,
+                use_checkpoint=use_checkpoint,
+                num_modalities=num_modalities,
+                use_gating=use_gating,
             ),
             ResBlock(
                 ch,
@@ -176,7 +228,7 @@ class UNetModel(nn.Module):
             ),
         )
         self._feature_size += ch
-
+        # Output blocks (decoder path)
         self.output_blocks = nn.ModuleList([])
         for level, mult in list(enumerate(channel_mult))[::-1]:
             for i in range(num_res_blocks + 1):
@@ -194,6 +246,7 @@ class UNetModel(nn.Module):
                 ]
                 ch = int(model_channels * mult)
                 if ds in attention_resolutions:
+                    # Self-attention
                     layers.append(
                         AttentionBlock(
                             ch,
@@ -203,6 +256,19 @@ class UNetModel(nn.Module):
                             use_new_attention_order=use_new_attention_order,
                         )
                     )
+                    # Cross-attention in output blocks (condition fusion)
+                    if use_cross_attention_in_output:
+                        layers.append(
+                            AdaptiveCrossAttentionBlock(
+                                channels=ch,
+                                context_dim=context_dim,
+                                num_heads=num_heads_upsample,
+                                num_head_channels=num_head_channels,
+                                use_checkpoint=use_checkpoint,
+                                num_modalities=num_modalities,
+                                use_gating=use_gating,
+                            )
+                        )
                 if level and i == num_res_blocks:
                     out_ch = ch
                     layers.append(
@@ -222,7 +288,7 @@ class UNetModel(nn.Module):
                     ds //= 2
                 self.output_blocks.append(TimestepEmbedSequential(*layers))
                 self._feature_size += ch
-
+        # Output projection
         self.out = nn.Sequential(
             normalization(ch),
             nn.SiLU(),
@@ -230,59 +296,60 @@ class UNetModel(nn.Module):
         )
 
     def convert_to_fp16(self):
-        """
-        Convert the torso of the model to float16.
-        """
+        """Convert the torso of the model to float16."""
         self.input_blocks.apply(convert_module_to_f16)
         self.middle_block.apply(convert_module_to_f16)
         self.output_blocks.apply(convert_module_to_f16)
 
     def convert_to_fp32(self):
-        """
-        Convert the torso of the model to float32.
-        """
+        """Convert the torso of the model to float32."""
         self.input_blocks.apply(convert_module_to_f32)
         self.middle_block.apply(convert_module_to_f32)
         self.output_blocks.apply(convert_module_to_f32)
 
-    def forward(self, x, timesteps, y=None):
+    def forward(self, x, timesteps, context=None, context_mask=None, target_id=None):
         """
         Apply the model to an input batch.
-        :param x: an [N x C x ...] Tensor of inputs.
-        :param timesteps: a 1-D batch of timesteps.
-        :param y: an [N] Tensor of labels, if class-conditional.
-        :return: an [N x C x ...] Tensor of outputs.
+
+        :param x: [B, in_channels, D, H, W] — noisy target latent.
+        :param timesteps: [B] — diffusion timestep indices.
+        :param context: [B, L, context_dim] — condition tokens from available
+                        modalities (flattened + prompt-embedded latents).
+        :param context_mask: [B, L] bool — True for valid context tokens,
+                             False for padding (from variable conditions).
+        :param target_id: [B] long — which modality to synthesize (0-3).
+        :return: [B, out_channels, D, H, W] — predicted noise.
         """
-        assert (y is not None) == (
-            self.num_classes is not None
-        ), "must specify y if and only if the model is class-conditional"
-
-        hs = []
+        # ---- Build conditioning embedding ----
+        # Sinusoidal timestep embedding
         emb = self.time_embed(timestep_embedding(timesteps, self.model_channels))
-
-        if self.num_classes is not None:
-            assert y.shape == (x.shape[0],)
-            emb = emb + self.label_emb(y)
-
+        # Add target modality embedding (FiLM conditioning)
+        if target_id is not None:
+            emb = emb + self.target_modality_emb(target_id)
+        # ---- Encoder (input blocks) ----
+        hs = []
         h = x.type(self.dtype)
         for module in self.input_blocks:
-            h = module(h, emb)
+            h = module(h, emb, context=context, context_mask=context_mask)
             hs.append(h)
-        h = self.middle_block(h, emb)
+        # ---- Bottleneck (middle block) ----
+        h = self.middle_block(h, emb, context=context, context_mask=context_mask)
+        # ---- Decoder (output blocks) ----
         for module in self.output_blocks:
             h = th.cat([h, hs.pop()], dim=1)
-            h = module(h, emb)
+            h = module(h, emb, context=context, context_mask=context_mask)
         h = h.type(x.dtype)
         return self.out(h)
 
-
-def create_model(
+def create_unified_model(
     image_size,
     num_channels,
     num_res_blocks,
+    in_channels=4,
+    out_channels=4,
+    context_dim=None,
     channel_mult="",
     learn_sigma=False,
-    class_cond=False,
     use_checkpoint=False,
     attention_resolutions="16",
     num_heads=1,
@@ -293,8 +360,9 @@ def create_model(
     resblock_updown=False,
     use_fp16=False,
     use_new_attention_order=False,
-    in_channels=8,
-    out_channels=4,
+    num_modalities=NUM_MODALITIES,
+    use_cross_attention_in_output=True,
+    use_gating=True,
 ):
     if channel_mult == "":
         if image_size == 512:
@@ -313,21 +381,20 @@ def create_model(
             raise ValueError(f"unsupported image size: {image_size}")
     else:
         channel_mult = tuple(int(ch_mult) for ch_mult in channel_mult.split(","))
-
     attention_ds = []
     for res in attention_resolutions.split(","):
         attention_ds.append(image_size // int(res))
-
-    return UNetModel(
+    return UnifiedUNetModel(
         image_size=image_size,
         in_channels=in_channels,
         model_channels=num_channels,
-        out_channels=(1*out_channels if not learn_sigma else 2*out_channels),
+        out_channels=(2 * out_channels if learn_sigma else out_channels),
         num_res_blocks=num_res_blocks,
         attention_resolutions=tuple(attention_ds),
         dropout=dropout,
         channel_mult=channel_mult,
-        num_classes=(NUM_CLASSES if class_cond else None),
+        num_modalities=num_modalities,
+        context_dim=context_dim,
         use_checkpoint=use_checkpoint,
         use_fp16=use_fp16,
         num_heads=num_heads,
@@ -336,4 +403,6 @@ def create_model(
         use_scale_shift_norm=use_scale_shift_norm,
         resblock_updown=resblock_updown,
         use_new_attention_order=use_new_attention_order,
+        use_cross_attention_in_output=use_cross_attention_in_output,
+        use_gating=use_gating,
     )

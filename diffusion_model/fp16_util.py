@@ -1,17 +1,17 @@
-# Original code is here: https://github.com/openai/guided-diffusion
-"""
-Helpers to train with 16-bit precision.
-"""
-
 import numpy as np
 import torch as th
 import torch.nn as nn
 from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+import logging as _logging
+# Minimal fallback for the removed logger module.
+# Only used by MixedPrecisionTrainer (fp16) which is not active in our pipeline.
+class _LoggerFallback:
+    def log(self, msg): _logging.info(msg)
+    def logkv_mean(self, key, val): pass
 
-from . import logger
+logger = _LoggerFallback()
 
 INITIAL_LOG_LOSS_SCALE = 20.0
-
 
 def convert_module_to_f16(l):
     """
@@ -22,7 +22,6 @@ def convert_module_to_f16(l):
         if l.bias is not None:
             l.bias.data = l.bias.data.half()
 
-
 def convert_module_to_f32(l):
     """
     Convert primitive modules to float32, undoing convert_module_to_f16().
@@ -31,7 +30,6 @@ def convert_module_to_f32(l):
         l.weight.data = l.weight.data.float()
         if l.bias is not None:
             l.bias.data = l.bias.data.float()
-
 
 def make_master_params(param_groups_and_shapes):
     """
@@ -49,7 +47,6 @@ def make_master_params(param_groups_and_shapes):
         master_params.append(master_param)
     return master_params
 
-
 def model_grads_to_master_grads(param_groups_and_shapes, master_params):
     """
     Copy the gradients from the model parameters into the master parameters
@@ -61,7 +58,6 @@ def model_grads_to_master_grads(param_groups_and_shapes, master_params):
         master_param.grad = _flatten_dense_tensors(
             [param_grad_or_zeros(param) for (_, param) in param_group]
         ).view(shape)
-
 
 def master_params_to_model_params(param_groups_and_shapes, master_params):
     """
@@ -75,10 +71,8 @@ def master_params_to_model_params(param_groups_and_shapes, master_params):
         ):
             param.detach().copy_(unflat_master_param)
 
-
 def unflatten_master_params(param_group, master_param):
     return _unflatten_dense_tensors(master_param, [param for (_, param) in param_group])
-
 
 def get_param_groups_and_shapes(named_model_params):
     named_model_params = list(named_model_params)
@@ -91,7 +85,6 @@ def get_param_groups_and_shapes(named_model_params):
         (1, -1),
     )
     return [scalar_vector_named_params, matrix_named_params]
-
 
 def master_params_to_state_dict(
     model, param_groups_and_shapes, master_params, use_fp16
@@ -113,7 +106,6 @@ def master_params_to_state_dict(
             state_dict[name] = master_params[i]
     return state_dict
 
-
 def state_dict_to_master_params(model, state_dict, use_fp16):
     if use_fp16:
         named_model_params = [
@@ -125,11 +117,9 @@ def state_dict_to_master_params(model, state_dict, use_fp16):
         master_params = [state_dict[name] for name, _ in model.named_parameters()]
     return master_params
 
-
 def zero_master_grads(master_params):
     for param in master_params:
         param.grad = None
-
 
 def zero_grad(model_params):
     for param in model_params:
@@ -138,13 +128,11 @@ def zero_grad(model_params):
             param.grad.detach_()
             param.grad.zero_()
 
-
 def param_grad_or_zeros(param):
     if param.grad is not None:
         return param.grad.data.detach()
     else:
         return th.zeros_like(param)
-
 
 class MixedPrecisionTrainer:
     def __init__(
@@ -158,12 +146,10 @@ class MixedPrecisionTrainer:
         self.model = model
         self.use_fp16 = use_fp16
         self.fp16_scale_growth = fp16_scale_growth
-
         self.model_params = list(self.model.parameters())
         self.master_params = self.model_params
         self.param_groups_and_shapes = None
         self.lg_loss_scale = initial_lg_loss_scale
-
         if self.use_fp16:
             self.param_groups_and_shapes = get_param_groups_and_shapes(
                 self.model.named_parameters()
@@ -196,10 +182,8 @@ class MixedPrecisionTrainer:
             logger.log(f"Found NaN, decreased lg_loss_scale to {self.lg_loss_scale}")
             zero_master_grads(self.master_params)
             return False
-
         logger.logkv_mean("grad_norm", grad_norm)
         logger.logkv_mean("param_norm", param_norm)
-
         self.master_params[0].grad.mul_(1.0 / (2 ** self.lg_loss_scale))
         opt.step()
         zero_master_grads(self.master_params)
@@ -231,7 +215,6 @@ class MixedPrecisionTrainer:
 
     def state_dict_to_master_params(self, state_dict):
         return state_dict_to_master_params(self.model, state_dict, self.use_fp16)
-
 
 def check_overflow(value):
     return (value == float("inf")) or (value == -float("inf")) or (value != value)

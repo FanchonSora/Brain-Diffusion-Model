@@ -47,10 +47,10 @@ $VENV train_latent_brats.py \
     --data_root "$DATA_ROOT" \
     --modality_dropout_prob 0.5 \
     --max_missing 2 \
-    --min_available 2 \
+    --min_conditions 1 \
     --input_size 192 \
     --depth_size 144 \
-    --batchsize 4 \
+    --batchsize 2 \
     --epochs 100000 \
     --train_lr 2e-5 \
     --results_folder ./results_latent \
