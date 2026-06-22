@@ -1,8 +1,3 @@
-#-*- coding:utf-8 -*-
-#
-# Original code is here: https://github.com/openai/guided-diffusion
-#
-
 import numpy as np
 import torch as th
 import torch.nn as nn
@@ -310,6 +305,10 @@ def create_model(
             channel_mult = (1, 1, 2, 3, 4)
         elif image_size == 64:
             channel_mult = (1, 2, 3, 4)
+        elif image_size == 48:
+            channel_mult = (1, 2, 4)
+        elif image_size == 24:
+            channel_mult = (1, 2)
         else:
             raise ValueError(f"unsupported image size: {image_size}")
     else:

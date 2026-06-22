@@ -1,9 +1,3 @@
-#-*- coding:utf-8 -*-
-#
-# Original code is here: https://github.com/lucidrains/denoising-diffusion-pytorch
-#
-
-
 import math
 import copy
 import torch
@@ -26,7 +20,6 @@ import time
 import os
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning)
-
 try:
     from apex import amp
     APEX_AVAILABLE = True
@@ -63,8 +56,6 @@ def loss_backwards(fp16, loss, optimizer, **kwargs):
     else:
         loss.backward(**kwargs)
 
-# small helper modules
-
 class EMA():
     def __init__(self, beta):
         super().__init__()
@@ -79,8 +70,6 @@ class EMA():
         if old is None:
             return new
         return old * self.beta + (1 - self.beta) * new
-
-# gaussian diffusion trainer class
 
 def extract(a, t, x_shape):
     b, *_ = t.shape
@@ -103,7 +92,6 @@ def cosine_beta_schedule(timesteps, s = 0.008):
     alphas_cumprod = alphas_cumprod / alphas_cumprod[0]
     betas = 1 - (alphas_cumprod[1:] / alphas_cumprod[:-1])
     return np.clip(betas, a_min = 0, a_max = 0.999)
-
 
 class GaussianDiffusion(nn.Module):
     def __init__(
@@ -130,33 +118,26 @@ class GaussianDiffusion(nn.Module):
         self.with_pairwised = with_pairwised
         self.apply_bce = apply_bce
         self.lambda_bce = lambda_bce
-
         if exists(betas):
             betas = betas.detach().cpu().numpy() if isinstance(betas, torch.Tensor) else betas
         else:
             betas = cosine_beta_schedule(timesteps)
-
         alphas = 1. - betas
         alphas_cumprod = np.cumprod(alphas, axis=0)
         alphas_cumprod_prev = np.append(1., alphas_cumprod[:-1])
-
         timesteps, = betas.shape
         self.num_timesteps = int(timesteps)
         self.loss_type = loss_type
-
         to_torch = partial(torch.tensor, dtype=torch.float32)
-
         self.register_buffer('betas', to_torch(betas))
         self.register_buffer('alphas_cumprod', to_torch(alphas_cumprod))
         self.register_buffer('alphas_cumprod_prev', to_torch(alphas_cumprod_prev))
-
         # calculations for diffusion q(x_t | x_{t-1}) and others
         self.register_buffer('sqrt_alphas_cumprod', to_torch(np.sqrt(alphas_cumprod)))
         self.register_buffer('sqrt_one_minus_alphas_cumprod', to_torch(np.sqrt(1. - alphas_cumprod)))
         self.register_buffer('log_one_minus_alphas_cumprod', to_torch(np.log(1. - alphas_cumprod)))
         self.register_buffer('sqrt_recip_alphas_cumprod', to_torch(np.sqrt(1. / alphas_cumprod)))
         self.register_buffer('sqrt_recipm1_alphas_cumprod', to_torch(np.sqrt(1. / alphas_cumprod - 1)))
-
         # calculations for posterior q(x_{t-1} | x_t, x_0)
         posterior_variance = betas * (1. - alphas_cumprod_prev) / (1. - alphas_cumprod)
         # above: equal to 1. / (1. / (1. - alpha_cumprod_tm1) + alpha_t / beta_t)
