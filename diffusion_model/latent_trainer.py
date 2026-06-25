@@ -62,15 +62,15 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         if cond_volumes is None or cond_volumes.shape[1] == 0:
             return None, None
             
-        B, K, D, H, W = cond_volumes.shape
+        B, K, H, W, D = cond_volumes.shape
         
         # Encode conditions under no_grad
         with torch.no_grad():
-            x_in = cond_volumes.view(B*K, 1, D, H, W)
+            x_in = cond_volumes.view(B*K, 1, H, W, D)
             latent_c = self.encode(x_in)  # [B*K, C_lat, d, h, w]
             
-        _, C_lat, d, h, w = latent_c.shape
-        latent_c = latent_c.view(B, K, C_lat, d, h, w)
+        _, C_lat, h, w, d = latent_c.shape
+        latent_c = latent_c.view(B, K, C_lat, h, w, d)
         
         # Replace -1 in cond_ids with 0 to prevent embedding out-of-bounds
         safe_cond_ids = torch.clamp(cond_ids, min=0)
@@ -85,13 +85,13 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         latent_c = torch.stack(latents_with_emb, dim=1) # [B, K, C_lat, d, h, w]
         
         # Flatten to tokens
-        # [B, K, C_lat, d, h, w] -> [B, K, C_lat, d*h*w] -> [B, K*d*h*w, C_lat]
+        # [B, K, C_lat, h, w, d] -> [B, K, C_lat, h*w*d] -> [B, K*h*w*d, C_lat]
         latent_c_flat = latent_c.view(B, K, C_lat, -1).transpose(2, 3).contiguous()
-        latent_c_flat = latent_c_flat.view(B, K * d * h * w, C_lat)
+        latent_c_flat = latent_c_flat.view(B, K * h * w * d, C_lat)
         
         # Prepare context_mask
-        mask_expanded = cond_padding_mask.unsqueeze(-1).expand(B, K, d * h * w)
-        context_mask = mask_expanded.reshape(B, K * d * h * w)
+        mask_expanded = cond_padding_mask.unsqueeze(-1).expand(B, K, h * w * d)
+        context_mask = mask_expanded.reshape(B, K * h * w * d)
         
         return latent_c_flat, context_mask
 
@@ -125,10 +125,10 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         with torch.no_grad():
             latent_x = self.encode(target_volume)
             
-        b, c, d, h, w = latent_x.shape
+        b, c, h, w, d = latent_x.shape
         device = latent_x.device
-        assert h == self.latent_size and w == self.latent_size, \
-            f'height and width of latent must be {self.latent_size}, but now h={h} and w={w}'
+        assert h == self.latent_size and w == self.latent_size and d == self.latent_depth, \
+            f'latent spatial dims must be ({self.latent_size}, {self.latent_size}, {self.latent_depth}), got ({h}, {w}, {d})'
         
         # Prepare context (modality embedding allows gradients)
         context, context_mask = self._prepare_context(cond_volumes, cond_ids, cond_padding_mask)
@@ -153,7 +153,7 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         """
         context, context_mask = self._prepare_context(cond_volumes, cond_ids, cond_padding_mask)
         
-        latent_shape = (batch_size, self.channels, self.latent_depth, self.latent_size, self.latent_size)
+        latent_shape = (batch_size, self.channels, self.latent_size, self.latent_size, self.latent_depth)
         
         # Sample in latent space
         device = self.betas.device

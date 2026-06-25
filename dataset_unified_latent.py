@@ -274,29 +274,30 @@ class UnifiedCrossAttentionDataset(Dataset):
         # 4. Apply modality dropout to conditions
         cond_modalities_surviving = self._apply_condition_dropout(cond_modalities_full)
 
-        # 5. Prepare target tensor: [1, D, H, W]
+        # 5. Prepare target tensor: [1, H, W, D]
+        #    Keep same axis order as AE training (no permute)
         target_vol = all_volumes[target_mod]
         target_tensor = torch.tensor(target_vol, dtype=torch.float32)
-        # [H, W, D] → [D, H, W] → [1, D, H, W]
-        target_tensor = target_tensor.permute(2, 0, 1).unsqueeze(0).contiguous()
+        # [H, W, D] → [1, H, W, D]
+        target_tensor = target_tensor.unsqueeze(0).contiguous()
 
         # 6. Prepare condition tensors and IDs
-        #    Each condition: [1, D, H, W]
-        #    Stack to: [K, D, H, W] where K = number of surviving conditions
+        #    Each condition: [1, H, W, D]
+        #    Stack to: [K, H, W, D] where K = number of surviving conditions
         cond_tensors = []
         cond_ids = []
         for mod in cond_modalities_surviving:
             vol = all_volumes[mod]
             t = torch.tensor(vol, dtype=torch.float32)
-            t = t.permute(2, 0, 1).unsqueeze(0).contiguous()  # [1, D, H, W]
+            t = t.unsqueeze(0).contiguous()  # [1, H, W, D] - same axis order as AE training
             cond_tensors.append(t)
             cond_ids.append(MODALITY_TO_ID[mod])
 
         if len(cond_tensors) > 0:
-            cond_volumes = torch.cat(cond_tensors, dim=0)  # [K, D, H, W]
+            cond_volumes = torch.cat(cond_tensors, dim=0)  # [K, H, W, D]
         else:
             # Edge case: no conditions (unconditional generation)
-            cond_volumes = torch.zeros(0, self.depth_size, self.input_size, self.input_size,
+            cond_volumes = torch.zeros(0, self.input_size, self.input_size, self.depth_size,
                                        dtype=torch.float32)
 
         cond_ids_tensor = torch.tensor(cond_ids, dtype=torch.long)
@@ -310,9 +311,9 @@ class UnifiedCrossAttentionDataset(Dataset):
                 cond_mask[i] = 1.0
 
         return {
-            'target_volume': target_tensor,          # [1, D, H, W]
+            'target_volume': target_tensor,          # [1, H, W, D]
             'target_id': target_id,                  # int
-            'cond_volumes': cond_volumes,             # [K, D, H, W], K ∈ {0, 1, 2, 3}
+            'cond_volumes': cond_volumes,             # [K, H, W, D], K ∈ {0, 1, 2, 3}
             'cond_ids': cond_ids_tensor,              # [K] long tensor
             'cond_mask': cond_mask,                   # [3] binary mask
             'num_conditions': len(cond_modalities_surviving),  # int, for padding in collate
@@ -338,13 +339,13 @@ class UnifiedCrossAttentionDataset(Dataset):
 
         # Get spatial dims from first item
         sample = batch[0]
-        _, D, H, W = sample['target_volume'].shape
+        _, H, W, D = sample['target_volume'].shape
 
         # Pre-allocate padded tensors
-        target_volumes = torch.stack([item['target_volume'] for item in batch], dim=0)   # [B, 1, D, H, W]
+        target_volumes = torch.stack([item['target_volume'] for item in batch], dim=0)   # [B, 1, H, W, D]
         target_ids = torch.tensor([item['target_id'] for item in batch], dtype=torch.long)  # [B]
 
-        cond_volumes_padded = torch.zeros(batch_size, max_k, D, H, W, dtype=torch.float32)
+        cond_volumes_padded = torch.zeros(batch_size, max_k, H, W, D, dtype=torch.float32)
         cond_ids_padded = torch.full((batch_size, max_k), fill_value=-1, dtype=torch.long)
         cond_padding_mask = torch.zeros(batch_size, max_k, dtype=torch.bool)  # True = valid
 
@@ -359,9 +360,9 @@ class UnifiedCrossAttentionDataset(Dataset):
         case_names = [item['case_name'] for item in batch]
 
         return {
-            'target_volume': target_volumes,          # [B, 1, D, H, W]
+            'target_volume': target_volumes,          # [B, 1, H, W, D]
             'target_id': target_ids,                  # [B]
-            'cond_volumes': cond_volumes_padded,       # [B, K_max, D, H, W]
+            'cond_volumes': cond_volumes_padded,       # [B, K_max, H, W, D]
             'cond_ids': cond_ids_padded,               # [B, K_max]
             'cond_padding_mask': cond_padding_mask,    # [B, K_max] — True = valid condition
             'cond_mask': cond_masks,                   # [B, 3]

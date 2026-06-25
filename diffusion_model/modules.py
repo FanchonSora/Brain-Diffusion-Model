@@ -635,12 +635,16 @@ class AdaptiveCrossAttentionBlock(CrossAttentionEnabled):
         attn_out = attn_out.transpose(1, 2).contiguous().view(b, spatial_len, c)
         # ---- Apply gating (modulate attention output) ----
         if self.use_gating and hasattr(self, 'gate_mlp'):
-            # gate_weights: [B, num_modalities] → broadcast to [B, 1, 1]
-            # Scale the attention output by the mean gate weight.
-            # Rescale so mean is 1.0 (gates modulate, not suppress).
-            gate_scale = gate_weights.mean(dim=-1, keepdim=True).unsqueeze(1)  # [B, 1, 1]
-            gate_scale = gate_scale * self.num_modalities
-            attn_out = attn_out * gate_scale
+            # gate_weights: [B, num_modalities] — learned per-modality importance
+            # Use sigmoid instead of softmax mean (which collapses to ~1.0)
+            # to allow independent per-modality scaling.
+            gate_scale = th.sigmoid(gate_logits)  # [B, num_modalities]
+            # Average the gate values to produce a scalar scale per sample
+            # This allows the model to suppress or boost overall cross-attention
+            gate_scale = gate_scale.mean(dim=-1, keepdim=True).unsqueeze(1)  # [B, 1, 1]
+            # Scale by 2.0 so the range is ~[0, 2] instead of [0, 1]
+            # This allows both suppression and amplification of attention output
+            attn_out = attn_out * (gate_scale * 2.0)
         # ---- Output projection + residual ----
         out = self.proj_out(attn_out)  # [B, L_q, C]
         out = out.permute(0, 2, 1).reshape(b, c, *spatial)  # [B, C, D, H, W]

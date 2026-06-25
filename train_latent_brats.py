@@ -38,87 +38,99 @@ class UnifiedTrainer(Trainer):
             "2_dropped": 0,
         }
 
-        while self.step < self.train_num_steps:
-            accumulated_loss = []
-            for i in range(self.gradient_accumulate_every):
-                data = next(self.dl)
-                
-                target_volume = data['target_volume'].cuda()       # [B, 1, D, H, W]
-                target_id = data['target_id'].cuda()               # [B]
-                cond_volumes = data['cond_volumes'].cuda()         # [B, K, D, H, W]
-                cond_ids = data['cond_ids'].cuda()                 # [B, K]
-                cond_padding_mask = data['cond_padding_mask'].cuda() # [B, K] bool
-                cond_mask = data['cond_mask']                      # [B, 3]
-
-                # Update missing cases stats
-                for mask in cond_mask:
-                    dropped = 3 - int(mask.sum().item())
-                    if f"{dropped}_dropped" in missing_case_stats:
-                        missing_case_stats[f"{dropped}_dropped"] += 1
-
-                loss = self.model(
-                    target_volume=target_volume,
-                    target_id=target_id,
-                    cond_volumes=cond_volumes,
-                    cond_ids=cond_ids,
-                    cond_padding_mask=cond_padding_mask,
-                )
-                loss = loss.sum() / self.batch_size
-                print(f'{self.step}: {loss.item()}')
-                backwards(loss / self.gradient_accumulate_every, self.opt)
-                accumulated_loss.append(loss.item())
-                
-            average_loss = np.mean(accumulated_loss)
-            self.writer.add_scalar("training_loss", average_loss, self.step)
-            self.opt.step()
-            self.opt.zero_grad()
-            
-            if self.step % self.update_ema_every == 0:
-                self.step_ema()
-                
-            if self.step != 0 and self.step % self.save_and_sample_every == 0:
-                milestone = self.step // self.save_and_sample_every
-                
-                # Sample conditions from dataloader
-                val_data = next(self.dl)
-                
-                # For sampling, we need to pick a target. We can iterate through modalities and generate each.
-                ref = nib.load("reference_brats.nii.gz") if os.path.exists("reference_brats.nii.gz") else None
-                affine = ref.affine if ref else np.eye(4)
-                
-                # Use the first sample in the batch
-                cond_volumes = val_data['cond_volumes'][0:1].cuda()
-                cond_ids = val_data['cond_ids'][0:1].cuda()
-                cond_padding_mask = val_data['cond_padding_mask'][0:1].cuda()
-                
-                for mod_idx, mod in enumerate(self.modalities):
-                    # For visualization, generate each modality given the conditions
-                    tgt_id = torch.tensor([mod_idx], dtype=torch.long, device="cuda")
+        try:
+            while self.step < self.train_num_steps:
+                accumulated_loss = []
+                for i in range(self.gradient_accumulate_every):
+                    data = next(self.dl)
                     
-                    img = self.ema_model.sample(
-                        batch_size=1,
-                        target_id=tgt_id,
+                    target_volume = data['target_volume'].cuda()       # [B, 1, D, H, W]
+                    target_id = data['target_id'].cuda()               # [B]
+                    cond_volumes = data['cond_volumes'].cuda()         # [B, K, D, H, W]
+                    cond_ids = data['cond_ids'].cuda()                 # [B, K]
+                    cond_padding_mask = data['cond_padding_mask'].cuda() # [B, K] bool
+                    cond_mask = data['cond_mask']                      # [B, 3]
+
+                    # Update missing cases stats
+                    for mask in cond_mask:
+                        dropped = 3 - int(mask.sum().item())
+                        if f"{dropped}_dropped" in missing_case_stats:
+                            missing_case_stats[f"{dropped}_dropped"] += 1
+
+                    loss = self.model(
+                        target_volume=target_volume,
+                        target_id=target_id,
                         cond_volumes=cond_volumes,
                         cond_ids=cond_ids,
                         cond_padding_mask=cond_padding_mask,
                     )
+                    loss = loss.sum() / self.batch_size
+                    print(f'{self.step}: {loss.item()}')
+                    backwards(loss / self.gradient_accumulate_every, self.opt)
+                    accumulated_loss.append(loss.item())
                     
-                    img = torch.squeeze(img)
-                    img = img.transpose(2, 0).cpu().numpy()
-                    img = img.reshape([self.image_size, self.image_size, self.depth_size])
-                    nifti_img = nib.Nifti1Image(img, affine=affine)
-                    nib.save(nifti_img, str(self.results_folder / f'{mod}/sample-{milestone}.nii.gz'))
-                    
-                self.save(milestone)
+                average_loss = np.mean(accumulated_loss)
+                self.writer.add_scalar("training_loss", average_loss, self.step)
+                self.opt.step()
+                self.opt.zero_grad()
                 
-                # Log missing cases stats
-                with open(os.path.join(self.log_dir, "missing_cases_stats.json"), "w") as f:
-                    json.dump(missing_case_stats, f, indent=4)
+                if self.step % self.update_ema_every == 0:
+                    self.step_ema()
                     
-            self.step += 1
+                if self.step != 0 and self.step % self.save_and_sample_every == 0:
+                    milestone = self.step // self.save_and_sample_every
+                    
+                    # Sample conditions from dataloader
+                    val_data = next(self.dl)
+                    
+                    # For sampling, we need to pick a target. We can iterate through modalities and generate each.
+                    ref = nib.load("reference_brats.nii.gz") if os.path.exists("reference_brats.nii.gz") else None
+                    affine = ref.affine if ref else np.eye(4)
+                    
+                    # Use the first sample in the batch
+                    cond_volumes = val_data['cond_volumes'][0:1].cuda()
+                    cond_ids = val_data['cond_ids'][0:1].cuda()
+                    cond_padding_mask = val_data['cond_padding_mask'][0:1].cuda()
+                    
+                    for mod_idx, mod in enumerate(self.modalities):
+                        # For visualization, generate each modality given the conditions
+                        tgt_id = torch.tensor([mod_idx], dtype=torch.long, device="cuda")
+                        
+                        img = self.ema_model.sample(
+                            batch_size=1,
+                            target_id=tgt_id,
+                            cond_volumes=cond_volumes,
+                            cond_ids=cond_ids,
+                            cond_padding_mask=cond_padding_mask,
+                        )
+                        
+                        img = torch.squeeze(img)
+                        img = img.cpu().numpy()
+                        img = img.reshape([self.image_size, self.image_size, self.depth_size])
+                        nifti_img = nib.Nifti1Image(img, affine=affine)
+                        nib.save(nifti_img, str(self.results_folder / f'{mod}/sample-{milestone}.nii.gz'))
+                        
+                    self.save(milestone)
+                    
+                    # Log missing cases stats
+                    with open(os.path.join(self.log_dir, "missing_cases_stats.json"), "w") as f:
+                        json.dump(missing_case_stats, f, indent=4)
+                        
+                self.step += 1
+                
+            print('training completed')
+            self.writer.close()
             
-        print('training completed')
-        self.writer.close()
+        except KeyboardInterrupt:
+            print(f"\n[WARNING] Training interrupted by user at step {self.step}.")
+            print("Saving latest checkpoint...")
+            self.save("latest_interrupt")
+            with open(os.path.join(self.log_dir, "missing_cases_stats.json"), "w") as f:
+                json.dump(missing_case_stats, f, indent=4)
+            self.writer.close()
+            print("Checkpoint saved. Exiting gracefully.")
+            import sys
+            sys.exit(0)
 
 def main():
     parser = argparse.ArgumentParser(description="Train Latent Diffusion for Unified Missing Modality Imputation")
@@ -133,6 +145,8 @@ def main():
     parser.add_argument('--results_folder', type=str, default='./results_latent')
     parser.add_argument('--ae_weights', type=str, default='',
                         help='Path to pretrained AutoencoderKL weights')
+    parser.add_argument('--resume_milestone', type=str, default=None,
+                        help='Milestone (e.g., "10", "latest_interrupt") to resume training from.')
 
     # Dropout configs
     parser.add_argument('--modality_dropout_prob', type=float, default=0.5)
@@ -222,6 +236,8 @@ def main():
         modalities=list(ALL_MODALITIES),
         diffusion_model=diffusion,
         dataset=dataset,
+        image_size=args.input_size,
+        depth_size=args.depth_size,
         train_batch_size=args.batchsize,
         train_lr=args.train_lr,
         train_num_steps=args.epochs,
@@ -238,6 +254,13 @@ def main():
     trainer.dl = cycle(dataloader)
 
     # 7. Train
+    if args.resume_milestone is not None:
+        try:
+            trainer.load(args.resume_milestone)
+            print(f"Resumed from milestone {args.resume_milestone}, starting at step {trainer.step}")
+        except Exception as e:
+            print(f"Failed to load milestone {args.resume_milestone}: {e}")
+            
     trainer.train()
 
 if __name__ == '__main__':

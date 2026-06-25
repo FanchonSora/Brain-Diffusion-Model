@@ -56,7 +56,8 @@ $VENV train_latent_brats.py \
     --results_folder ./results_latent \
     --ae_weights ./results_ae/checkpoints/ae_latest.pt \
     --ae_num_channels 32,64,64 \
-    --ae_latent_dim 4
+    --ae_latent_dim 4 \
+    --resume_milestone latest_interrupt
 
 echo "============================================"
 echo "STAGE 2 COMPLETE: Latent Diffusion training finished."
