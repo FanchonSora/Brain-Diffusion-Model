@@ -1,6 +1,7 @@
 import os
 import argparse
 import torch
+import torch.nn.functional as F
 from pathlib import Path
 import numpy as np
 from tqdm import tqdm
@@ -8,24 +9,193 @@ import time
 from functools import partial
 import nibabel as nib
 import json
+import datetime
 
+from skimage.metrics import structural_similarity
 from generative.networks.nets import AutoencoderKL
 from dataset_unified_latent import build_unified_dataloader, ALL_MODALITIES, MODALITY_TO_ID
 from diffusion_model.latent_trainer import LatentGaussianDiffusion
 from diffusion_model.unet_brats import create_unified_model
 from diffusion_model.trainer_brats import Trainer, loss_backwards
 
+# ============================================================
+# Validation metrics (lightweight, no full evaluation suite)
+# ============================================================
+
+def compute_val_metrics(pred: torch.Tensor, target: torch.Tensor):
+    """
+    Compute MAE, MSE, PSNR, SSIM between pred and target volumes.
+    Both are expected in [-1, 1] range; internally rescaled to [0, 1].
+    """
+    pred_01 = torch.clamp((pred + 1.0) / 2.0, 0.0, 1.0)
+    target_01 = torch.clamp((target + 1.0) / 2.0, 0.0, 1.0)
+
+    mae = torch.mean(torch.abs(pred_01 - target_01)).item()
+    mse = F.mse_loss(pred_01, target_01).item()
+    psnr = 20 * np.log10(1.0 / np.sqrt(mse + 1e-8))
+
+    pred_np = pred_01.squeeze().detach().cpu().numpy()
+    target_np = target_01.squeeze().detach().cpu().numpy()
+
+    try:
+        ssim = float(structural_similarity(
+            pred_np, target_np,
+            data_range=1.0,
+            win_size=3,
+        ))
+    except Exception:
+        ssim = 0.0
+
+    return mae, mse, psnr, ssim
+
+
 class UnifiedTrainer(Trainer):
     """
     Trainer for Prompt-Guided Adaptive Cross-Attention model.
+    Supports periodic validation on the validation split.
     """
-    def __init__(self, modalities, *args, **kwargs):
+    def __init__(self, modalities, val_dataloader=None, validate_every=10000,
+                 val_num_cases=10, *args, **kwargs):
         self.modalities = modalities
+        self.val_dl = val_dataloader
+        self.validate_every = validate_every
+        self.val_num_cases = val_num_cases
         super().__init__(*args, **kwargs)
 
         # Create output folders for all modalities
         for mod in self.modalities:
             os.makedirs(f"{self.results_folder}/{mod}", exist_ok=True)
+
+        # Validation history file
+        self.val_history_path = os.path.join(str(self.results_folder), 'validation_history.json')
+        self.val_history = self._load_val_history()
+
+    def _load_val_history(self):
+        """Load existing validation history if resuming training."""
+        if os.path.exists(self.val_history_path):
+            try:
+                with open(self.val_history_path, 'r') as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {'history': [], 'best': None}
+
+    def _save_val_history(self):
+        """Save validation history atomically."""
+        tmp_path = self.val_history_path + '.tmp'
+        with open(tmp_path, 'w') as f:
+            json.dump(self.val_history, f, indent=2)
+        os.replace(tmp_path, self.val_history_path)
+
+    @torch.no_grad()
+    def validate(self):
+        """
+        Run validation on a subset of validation cases using the EMA model.
+        Evaluates full-condition (3→1) synthesis for all 4 target modalities.
+        Returns a dict of aggregated metrics.
+        """
+        if self.val_dl is None:
+            print('[VAL] No validation dataloader configured, skipping.')
+            return None
+
+        self.ema_model.eval()
+        print(f'\n{"="*60}')
+        print(f'VALIDATION at step {self.step}')
+        print(f'{"="*60}')
+
+        all_mae, all_mse, all_psnr, all_ssim = [], [], [], []
+        cases_evaluated = 0
+
+        for batch in self.val_dl:
+            if cases_evaluated >= self.val_num_cases:
+                break
+
+            target_volume = batch['target_volume'].cuda()        # [B, 1, H, W, D]
+            target_id = batch['target_id'].cuda()                # [B]
+            cond_volumes = batch['cond_volumes'].cuda()          # [B, K, H, W, D]
+            cond_ids = batch['cond_ids'].cuda()                  # [B, K]
+            cond_padding_mask = batch['cond_padding_mask'].cuda() # [B, K]
+
+            B = target_volume.shape[0]
+
+            for b_idx in range(B):
+                if cases_evaluated >= self.val_num_cases:
+                    break
+
+                # Single-sample inference
+                tgt_vol = target_volume[b_idx:b_idx+1]       # [1, 1, H, W, D]
+                tgt_id = target_id[b_idx:b_idx+1]            # [1]
+                c_vol = cond_volumes[b_idx:b_idx+1]          # [1, K, H, W, D]
+                c_ids = cond_ids[b_idx:b_idx+1]              # [1, K]
+                c_mask = cond_padding_mask[b_idx:b_idx+1]     # [1, K]
+
+                pred = self.ema_model.sample(
+                    batch_size=1,
+                    target_id=tgt_id,
+                    cond_volumes=c_vol,
+                    cond_ids=c_ids,
+                    cond_padding_mask=c_mask,
+                )
+
+                mae, mse, psnr, ssim = compute_val_metrics(pred, tgt_vol)
+                all_mae.append(mae)
+                all_mse.append(mse)
+                all_psnr.append(psnr)
+                all_ssim.append(ssim)
+                cases_evaluated += 1
+
+                print(f'  Case {cases_evaluated}/{self.val_num_cases}: '
+                      f'MAE={mae:.4f}  PSNR={psnr:.2f}dB  SSIM={ssim:.4f}')
+
+            # Free GPU memory between batches
+            torch.cuda.empty_cache()
+
+        # Aggregate
+        metrics = {
+            'step': self.step,
+            'timestamp': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'num_cases': cases_evaluated,
+            'mae': float(np.mean(all_mae)),
+            'mse': float(np.mean(all_mse)),
+            'psnr': float(np.mean(all_psnr)),
+            'ssim': float(np.mean(all_ssim)),
+        }
+
+        # Log to TensorBoard
+        self.writer.add_scalar('val/mae', metrics['mae'], self.step)
+        self.writer.add_scalar('val/mse', metrics['mse'], self.step)
+        self.writer.add_scalar('val/psnr', metrics['psnr'], self.step)
+        self.writer.add_scalar('val/ssim', metrics['ssim'], self.step)
+
+        # Track best
+        is_best = False
+        if self.val_history['best'] is None or metrics['psnr'] > self.val_history['best']['psnr']:
+            self.val_history['best'] = metrics.copy()
+            is_best = True
+            # Save best model
+            self.save('best_val')
+
+        # Append to history
+        metrics_with_best = metrics.copy()
+        metrics_with_best['is_best'] = is_best
+        self.val_history['history'].append(metrics_with_best)
+        self._save_val_history()
+
+        # Print summary
+        print(f'\n--- Validation Summary (step {self.step}) ---')
+        print(f'  MAE:  {metrics["mae"]:.4f}')
+        print(f'  MSE:  {metrics["mse"]:.4f}')
+        print(f'  PSNR: {metrics["psnr"]:.2f} dB')
+        print(f'  SSIM: {metrics["ssim"]:.4f}')
+        if is_best:
+            print(f'  ★ NEW BEST PSNR! Saved as model-best_val.pt')
+        else:
+            best = self.val_history['best']
+            print(f'  Best so far: PSNR={best["psnr"]:.2f}dB at step {best["step"]}')
+        print(f'{"="*60}\n')
+
+        self.model.train()  # Switch back to training mode
+        return metrics
 
     def train(self):
         backwards = partial(loss_backwards, self.fp16)
@@ -77,6 +247,10 @@ class UnifiedTrainer(Trainer):
                 if self.step % self.update_ema_every == 0:
                     self.step_ema()
                     
+                # ---- Periodic validation ----
+                if self.step != 0 and self.validate_every > 0 and self.step % self.validate_every == 0:
+                    self.validate()
+
                 if self.step != 0 and self.step % self.save_and_sample_every == 0:
                     milestone = self.step // self.save_and_sample_every
                     
@@ -132,6 +306,47 @@ class UnifiedTrainer(Trainer):
             import sys
             sys.exit(0)
 
+def compute_scale_factor(autoencoder, dataloader, num_batches=50, device='cuda'):
+    """
+    Compute the appropriate scale_factor and shift_factor for latent diffusion.
+    
+    The diffusion noise schedule (cosine) is designed for data with zero mean and unit variance.
+    If the AE latent space has mean != 0.0 and std != 1.0, we need to rescale so that:
+        scaled_latent = (latent - shift_factor) * scale_factor  has  mean ≈ 0.0 and std ≈ 1.0
+    
+    Returns:
+        shift_factor = average_latent_mean
+        scale_factor = 1.0 / average_latent_std
+    """
+    autoencoder.eval()
+    all_stds = []
+    all_means = []
+    with torch.no_grad():
+        for i, batch in enumerate(dataloader):
+            if i >= num_batches:
+                break
+            target = batch['target_volume'].to(device)
+            if hasattr(autoencoder, 'encode_stage_2_inputs'):
+                z = autoencoder.encode_stage_2_inputs(target)
+            else:
+                z_mu, _ = autoencoder.encode(target)
+                z = z_mu
+            all_stds.append(z.std().item())
+            all_means.append(z.mean().item())
+    
+    avg_std = np.mean(all_stds)
+    avg_mean = np.mean(all_means)
+    scale_factor = 1.0 / avg_std
+    shift_factor = float(avg_mean)
+    
+    print(f"[INFO] Latent statistics (over {len(all_stds)} batches):")
+    print(f"  Average mean: {avg_mean:.4f}")
+    print(f"  Average std: {avg_std:.4f}")
+    print(f"  Computed shift_factor: {shift_factor:.6f}")
+    print(f"  Computed scale_factor: {scale_factor:.6f}")
+    return shift_factor, scale_factor
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train Latent Diffusion for Unified Missing Modality Imputation")
     parser.add_argument('--data_root', type=str, default='dataset/brats2021')
@@ -142,11 +357,19 @@ def main():
     parser.add_argument('--timesteps', type=int, default=1000)
     parser.add_argument('--train_lr', type=float, default=2e-5)
     parser.add_argument('--save_and_sample_every', type=int, default=1000)
+    parser.add_argument('--validate_every', type=int, default=10000,
+                        help='Run validation every N steps (0 to disable)')
+    parser.add_argument('--val_num_cases', type=int, default=10,
+                        help='Number of validation cases to evaluate each time')
     parser.add_argument('--results_folder', type=str, default='./results_latent')
     parser.add_argument('--ae_weights', type=str, default='',
                         help='Path to pretrained AutoencoderKL weights')
     parser.add_argument('--resume_milestone', type=str, default=None,
                         help='Milestone (e.g., "10", "latest_interrupt") to resume training from.')
+    parser.add_argument('--scale_factor', type=float, default=0.0,
+                        help='Latent scale factor. If 0, auto-compute from AE statistics.')
+    parser.add_argument('--shift_factor', type=float, default=0.0,
+                        help='Latent shift factor (mean). If scale_factor=0, this is also auto-computed.')
 
     # Dropout configs
     parser.add_argument('--modality_dropout_prob', type=float, default=0.5)
@@ -164,7 +387,7 @@ def main():
     print(f"Modalities: {ALL_MODALITIES}")
     print(f"Dropout prob={args.modality_dropout_prob}, max_missing={args.max_missing}, min_conditions={args.min_conditions}")
 
-    # 1. Dataset & Dataloader
+    # 1. Dataset & Dataloader (train)
     dataset, dataloader = build_unified_dataloader(
         data_root=args.data_root,
         input_size=args.input_size,
@@ -176,6 +399,23 @@ def main():
         min_conditions=args.min_conditions,
         training=True
     )
+
+    # 1b. Validation dataset & dataloader (no dropout, full conditions)
+    val_dataloader = None
+    if args.validate_every > 0:
+        _, val_dataloader = build_unified_dataloader(
+            data_root=args.data_root,
+            input_size=args.input_size,
+            depth_size=args.depth_size,
+            batch_size=1,  # One case at a time to save VRAM
+            num_workers=2,
+            modality_dropout_prob=0.0,  # No dropout during validation
+            max_missing=0,
+            min_conditions=3,
+            training=False,
+            split='val',
+        )
+        print(f'Validation enabled: every {args.validate_every} steps, {args.val_num_cases} cases')
 
     # 2. AutoencoderKL
     ae_channels = [int(c) for c in args.ae_num_channels.split(',')]
@@ -205,6 +445,22 @@ def main():
     latent_size = args.input_size // downsample_factor
     latent_depth = args.depth_size // downsample_factor
 
+    # 3b. Compute scale_factor and shift_factor from AE latent statistics
+    if args.scale_factor > 0:
+        scale_factor = args.scale_factor
+        shift_factor = args.shift_factor
+        print(f"Using user-specified scale_factor: {scale_factor:.6f}, shift_factor: {shift_factor:.6f}")
+    else:
+        print("Auto-computing scale_factor and shift_factor from AE latent statistics...")
+        shift_factor, scale_factor = compute_scale_factor(autoencoder, dataloader, num_batches=50)
+    
+    # Save scale_factor and shift_factor for evaluation
+    sf_path = os.path.join(args.results_folder, 'scale_factor.json')
+    os.makedirs(args.results_folder, exist_ok=True)
+    with open(sf_path, 'w') as f:
+        json.dump({'shift_factor': shift_factor, 'scale_factor': scale_factor}, f, indent=4)
+    print(f"shift_factor={shift_factor:.6f}, scale_factor={scale_factor:.6f} saved to {sf_path}")
+
     # 4. UNet Model
     unet = create_unified_model(
         image_size=latent_size,
@@ -222,7 +478,8 @@ def main():
         autoencoder=autoencoder,
         latent_size=latent_size,
         latent_depth=latent_depth,
-        scale_factor=1.0,
+        scale_factor=scale_factor,
+        shift_factor=shift_factor,
         image_size=args.input_size,
         depth_size=args.depth_size,
         channels=ld,  # Operating on single modality
@@ -234,6 +491,9 @@ def main():
     # 6. Trainer
     trainer = UnifiedTrainer(
         modalities=list(ALL_MODALITIES),
+        val_dataloader=val_dataloader,
+        validate_every=args.validate_every,
+        val_num_cases=args.val_num_cases,
         diffusion_model=diffusion,
         dataset=dataset,
         image_size=args.input_size,
@@ -254,6 +514,27 @@ def main():
     trainer.dl = cycle(dataloader)
 
     # 7. Train
+    if args.resume_milestone is None:
+        import glob
+        import re
+        model_dir = os.path.join(args.results_folder, 'model')
+        if os.path.exists(model_dir):
+            ckpt_files = glob.glob(os.path.join(model_dir, 'model-*.pt'))
+            milestones = []
+            for f in ckpt_files:
+                match = re.search(r'model-(\d+|latest_interrupt)\.pt', os.path.basename(f))
+                if match:
+                    val = match.group(1)
+                    if val != 'latest_interrupt':
+                        milestones.append(int(val))
+            
+            # Prefer latest_interrupt if it's the only one or most recent (though we can't easily know if it's most recent)
+            # Let's just pick the max integer milestone, or 'latest_interrupt' if no integer ones exist.
+            if milestones:
+                args.resume_milestone = str(max(milestones))
+            elif os.path.exists(os.path.join(model_dir, 'model-latest_interrupt.pt')):
+                args.resume_milestone = 'latest_interrupt'
+
     if args.resume_milestone is not None:
         try:
             trainer.load(args.resume_milestone)

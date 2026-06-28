@@ -28,6 +28,7 @@ from .modules import (
     ResBlock,
     AttentionBlock,
     AdaptiveCrossAttentionBlock,
+    AdaptiveMambaCrossAttentionBlock,
     Upsample,
     Downsample,
 )
@@ -95,6 +96,7 @@ class UnifiedUNetModel(nn.Module):
         use_new_attention_order=False,
         use_cross_attention_in_output=True,
         use_gating=True,
+        use_mamba=True,
     ):
         super().__init__()
         if num_heads_upsample == -1:
@@ -118,6 +120,7 @@ class UnifiedUNetModel(nn.Module):
         self.num_head_channels = num_head_channels
         self.num_heads_upsample = num_heads_upsample
         self.use_cross_attention_in_output = use_cross_attention_in_output
+        self.use_mamba = use_mamba
         # Time embedding (sinusoidal → MLP)
         time_embed_dim = model_channels * 4
         self.time_embed = nn.Sequential(
@@ -209,7 +212,13 @@ class UnifiedUNetModel(nn.Module):
                 use_new_attention_order=use_new_attention_order,
             ),
             # Cross-attention for condition fusion (CORE NOVELTY)
-            AdaptiveCrossAttentionBlock(
+            AdaptiveMambaCrossAttentionBlock(
+                channels=ch,
+                context_dim=context_dim,
+                num_modalities=num_modalities,
+                use_checkpoint=use_checkpoint,
+                use_gating=use_gating,
+            ) if self.use_mamba else AdaptiveCrossAttentionBlock(
                 channels=ch,
                 context_dim=context_dim,
                 num_heads=num_heads,
@@ -259,7 +268,13 @@ class UnifiedUNetModel(nn.Module):
                     # Cross-attention in output blocks (condition fusion)
                     if use_cross_attention_in_output:
                         layers.append(
-                            AdaptiveCrossAttentionBlock(
+                            AdaptiveMambaCrossAttentionBlock(
+                                channels=ch,
+                                context_dim=context_dim,
+                                num_modalities=num_modalities,
+                                use_checkpoint=use_checkpoint,
+                                use_gating=use_gating,
+                            ) if self.use_mamba else AdaptiveCrossAttentionBlock(
                                 channels=ch,
                                 context_dim=context_dim,
                                 num_heads=num_heads_upsample,
@@ -363,6 +378,7 @@ def create_unified_model(
     num_modalities=NUM_MODALITIES,
     use_cross_attention_in_output=True,
     use_gating=True,
+    use_mamba=True,
 ):
     if channel_mult == "":
         if image_size == 512:
@@ -405,4 +421,5 @@ def create_unified_model(
         use_new_attention_order=use_new_attention_order,
         use_cross_attention_in_output=use_cross_attention_in_output,
         use_gating=use_gating,
+        use_mamba=use_mamba,
     )

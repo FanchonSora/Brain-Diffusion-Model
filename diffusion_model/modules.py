@@ -649,3 +649,98 @@ class AdaptiveCrossAttentionBlock(CrossAttentionEnabled):
         out = self.proj_out(attn_out)  # [B, L_q, C]
         out = out.permute(0, 2, 1).reshape(b, c, *spatial)  # [B, C, D, H, W]
         return x + out
+
+try:
+    from mamba_ssm import Mamba
+except ImportError:
+    Mamba = None
+
+class AdaptiveMambaCrossAttentionBlock(CrossAttentionEnabled):
+    """
+    Novelty: Replaces standard multi-head cross-attention with a Vision Mamba (VSSM) block.
+    This provides O(N) complexity with global receptive field, perfect for 3D latent conditioning.
+    """
+    def __init__(
+        self,
+        channels,
+        context_dim,
+        num_modalities=4,
+        use_checkpoint=True,
+        use_gating=False
+    ):
+        super().__init__()
+        self.channels = channels
+        self.context_dim = context_dim
+        self.use_checkpoint = use_checkpoint
+        self.use_gating = use_gating
+
+        self.norm_q = normalization(channels)
+        self.norm_kv = nn.LayerNorm(context_dim)
+        
+        # Project context to same channel dim
+        self.to_kv = nn.Linear(context_dim, channels)
+        
+        if Mamba is not None:
+            self.mamba = Mamba(
+                d_model=channels,
+                d_state=16,
+                d_conv=4,
+                expand=2,
+            )
+        else:
+            # Fallback if mamba is not installed yet
+            self.mamba = nn.Identity()
+
+        self.proj_out = zero_module(nn.Linear(channels, channels))
+        
+        if self.use_gating:
+            self.gate_mlp = nn.Sequential(
+                nn.Linear(channels, channels // 4),
+                nn.SiLU(),
+                nn.Linear(channels // 4, num_modalities),
+            )
+        
+    def forward(self, x, emb=None, context=None, context_mask=None):
+        return checkpoint(
+            self._forward, 
+            (x, context, context_mask), 
+            self.parameters(), 
+            self.use_checkpoint
+        )
+        
+    def _forward(self, x, context, context_mask):
+        b, c, *spatial = x.shape
+        spatial_len = 1
+        for s in spatial: spatial_len *= s
+        
+        if context is None or Mamba is None:
+            return x
+            
+        x_flat = x.reshape(b, c, spatial_len)
+        q = self.norm_q(x_flat).permute(0, 2, 1) # [B, L_q, C]
+        
+        ctx_normed = self.norm_kv(context)
+        kv = self.to_kv(ctx_normed) # [B, L_kv, C]
+        
+        # Cross-Attention via sequence concatenation
+        # Context acts as a prefix for the Mamba state to condition generation
+        concat_seq = th.cat([kv, q], dim=1) # [B, L_kv + L_q, C]
+        
+        # Mamba forward (O(N) global mixing)
+        out_seq = self.mamba(concat_seq)
+        
+        # Extract q part
+        L_kv = kv.shape[1]
+        out_q = out_seq[:, L_kv:, :] # [B, L_q, C]
+        
+        if self.use_gating and hasattr(self, 'gate_mlp'):
+            q_pooled = q.mean(dim=1)
+            gate_logits = self.gate_mlp(q_pooled)
+            gate_scale = th.sigmoid(gate_logits)
+            gate_scale = gate_scale.mean(dim=-1, keepdim=True).unsqueeze(1)
+            out_q = out_q * (gate_scale * 2.0)
+            
+        out = self.proj_out(out_q)
+        out = out.permute(0, 2, 1).reshape(b, c, *spatial)
+        
+        return x + out

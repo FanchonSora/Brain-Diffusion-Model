@@ -355,7 +355,8 @@ class Trainer(object):
         data = {
             'step': self.step,
             'model': self.model.state_dict(),
-            'ema': self.ema_model.state_dict()
+            'ema': self.ema_model.state_dict(),
+            'opt': self.opt.state_dict()
         }
         torch.save(data, str(self.results_folder/ f'model/model-{milestone}.pt'))
 
@@ -365,6 +366,8 @@ class Trainer(object):
         self.step = data['step']
         self.model.load_state_dict(data['model'])
         self.ema_model.load_state_dict(data['ema'])
+        if 'opt' in data:
+            self.opt.load_state_dict(data['opt'])
 
     def train(self):
         backwards = partial(loss_backwards, self.fp16)

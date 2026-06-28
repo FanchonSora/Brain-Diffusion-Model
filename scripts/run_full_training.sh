@@ -50,14 +50,15 @@ $VENV train_latent_brats.py \
     --min_conditions 1 \
     --input_size 192 \
     --depth_size 144 \
-    --batchsize 2 \
+    --batchsize 1 \
     --epochs 100000 \
     --train_lr 2e-5 \
     --results_folder ./results_latent \
     --ae_weights ./results_ae/checkpoints/ae_latest.pt \
     --ae_num_channels 32,64,64 \
     --ae_latent_dim 4 \
-    --resume_milestone latest_interrupt
+    --validate_every 10000 \
+    --val_num_cases 10
 
 echo "============================================"
 echo "STAGE 2 COMPLETE: Latent Diffusion training finished."

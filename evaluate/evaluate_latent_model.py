@@ -187,7 +187,8 @@ def build_model(args, device: torch.device):
         autoencoder=autoencoder,
         latent_size=latent_size,
         latent_depth=latent_depth,
-        scale_factor=1.0,
+        scale_factor=args.scale_factor,
+        shift_factor=args.shift_factor,
         image_size=args.input_size,
         depth_size=args.depth_size,
         channels=ld,
@@ -531,6 +532,10 @@ def main():
     parser.add_argument('--ae_num_channels', type=str, default='32,64,64')
     parser.add_argument('--ae_latent_dim', type=int, default=4)
     parser.add_argument('--timesteps', type=int, default=1000)
+    parser.add_argument('--scale_factor', type=float, default=0.0,
+                        help='Latent scale factor (0 = auto-load from results_latent/scale_factor.json)')
+    parser.add_argument('--shift_factor', type=float, default=0.0,
+                        help='Latent shift factor (0 = auto-load from results_latent/scale_factor.json)')
 
     # Output
     parser.add_argument('--output_dir', type=str, default='evaluate/results_latent')
@@ -552,6 +557,24 @@ def main():
     print("=" * 70)
     print("Prompt-Guided Adaptive Cross-Attention — Evaluation")
     print("=" * 70)
+
+    # Auto-load scale_factor if not specified
+    if args.scale_factor <= 0.0:
+        # Try to load from the checkpoint directory (saved during training)
+        ckpt_dir = os.path.dirname(os.path.dirname(args.checkpoint))  # results_latent/
+        sf_path = os.path.join(ckpt_dir, 'scale_factor.json')
+        if os.path.exists(sf_path):
+            with open(sf_path, 'r') as f:
+                sf_data = json.load(f)
+            args.scale_factor = sf_data['scale_factor']
+            args.shift_factor = sf_data.get('shift_factor', 0.0)
+            print(f"[INFO] Auto-loaded scale_factor={args.scale_factor:.6f}, shift_factor={args.shift_factor:.6f} from {sf_path}")
+        else:
+            print(f"[WARN] No scale_factor.json found at {sf_path}, using scale_factor=1.0, shift_factor=0.0")
+            args.scale_factor = 1.0
+            args.shift_factor = 0.0
+    else:
+        print(f"[INFO] Using specified scale_factor={args.scale_factor:.6f}, shift_factor={args.shift_factor:.6f}")
 
     # 1. Load test split
     _, _, test_cases = make_split_case_lists(

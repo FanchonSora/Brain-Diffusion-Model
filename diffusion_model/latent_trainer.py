@@ -6,10 +6,11 @@ import torch.nn.functional as F
 from diffusion_model.trainer_brats import default, extract, noise_like
 
 class LatentGaussianDiffusion(GaussianDiffusion):
-    def __init__(self, denoise_fn, autoencoder, latent_size, latent_depth, scale_factor=1.0, *args, **kwargs):
+    def __init__(self, denoise_fn, autoencoder, latent_size, latent_depth, scale_factor=1.0, shift_factor=0.0, *args, **kwargs):
         super().__init__(denoise_fn, *args, **kwargs)
         self.autoencoder = autoencoder
         self.scale_factor = scale_factor
+        self.shift_factor = shift_factor
         self.latent_size = latent_size
         self.latent_depth = latent_depth
         
@@ -30,10 +31,10 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         """
         self.autoencoder.eval()
         if hasattr(self.autoencoder, 'encode_stage_2_inputs'):
-            latent = self.autoencoder.encode_stage_2_inputs(x) * self.scale_factor
+            latent = (self.autoencoder.encode_stage_2_inputs(x) - self.shift_factor) * self.scale_factor
         else:
             z_mu, z_sigma = self.autoencoder.encode(x)
-            latent = z_mu * self.scale_factor
+            latent = (z_mu - self.shift_factor) * self.scale_factor
         return latent
 
     @torch.no_grad()
@@ -43,7 +44,7 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         latent: [B, latent_channels, D, H, W]
         """
         self.autoencoder.eval()
-        latent = latent / self.scale_factor
+        latent = (latent / self.scale_factor) + self.shift_factor
         
         if hasattr(self.autoencoder, 'decode_stage_2_outputs'):
             recon = self.autoencoder.decode_stage_2_outputs(latent)
@@ -104,12 +105,29 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         # Call denoise_fn with new signature
         x_recon = self.denoise_fn(x_noisy, t, context=context, context_mask=context_mask, target_id=target_id)
 
+        # Calculate base loss without reduction
         if self.loss_type == 'l1':
-            loss = (noise - x_recon).abs().mean()
+            loss = (noise - x_recon).abs()
         elif self.loss_type == 'l2':
-            loss = F.mse_loss(x_recon, noise)
+            loss = F.mse_loss(x_recon, noise, reduction='none')
         else:
             raise NotImplementedError()
+
+        # Min-SNR Weighting Strategy (gamma=5.0)
+        # SNR = alphas_cumprod / (1 - alphas_cumprod)
+        alphas_cumprod = self.alphas_cumprod.to(t.device)[t]
+        snr = alphas_cumprod / (1 - alphas_cumprod)
+        gamma = 5.0
+        
+        # Weight for noise prediction: min(1, gamma / snr)
+        min_snr_weight = torch.clamp(gamma / snr, max=1.0)
+        
+        # Reshape for broadcasting [B, 1, 1, 1, 1] for 3D latent
+        # x_start shape is [B, C, D, H, W], so we need 5 dimensions
+        min_snr_weight = min_snr_weight.view(-1, 1, 1, 1, 1)
+        
+        # Apply weighting and reduce mean
+        loss = (loss * min_snr_weight).mean()
 
         return loss
 
