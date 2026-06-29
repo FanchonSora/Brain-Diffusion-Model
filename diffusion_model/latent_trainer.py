@@ -13,7 +13,7 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         self.shift_factor = shift_factor
         self.latent_size = latent_size
         self.latent_depth = latent_depth
-        
+    
         # Freeze autoencoder
         for param in self.autoencoder.parameters():
             param.requires_grad = False
@@ -166,9 +166,6 @@ class LatentGaussianDiffusion(GaussianDiffusion):
 
     @torch.no_grad()
     def sample(self, batch_size=1, target_id=None, cond_volumes=None, cond_ids=None, cond_padding_mask=None):
-        """
-        Inference: generate single target modality.
-        """
         context, context_mask = self._prepare_context(cond_volumes, cond_ids, cond_padding_mask)
         
         latent_shape = (batch_size, self.channels, self.latent_size, self.latent_size, self.latent_depth)
@@ -184,7 +181,7 @@ class LatentGaussianDiffusion(GaussianDiffusion):
             
             # predict
             model_mean, _, model_log_variance = self.p_mean_variance(
-                x=img, t=t, context=context, context_mask=context_mask, target_id=target_id, clip_denoised=True
+                x=img, t=t, context=context, context_mask=context_mask, target_id=target_id, clip_denoised=False
             )
             
             noise = noise_like(img.shape, device, False)

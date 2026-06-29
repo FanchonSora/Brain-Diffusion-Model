@@ -142,6 +142,23 @@ class UnifiedTrainer(Trainer):
                 all_mse.append(mse)
                 all_psnr.append(psnr)
                 all_ssim.append(ssim)
+                
+                # Log the first case image to TensorBoard for visual inspection
+                if cases_evaluated == 0:
+                    D = tgt_vol.shape[-1]
+                    mid_d = D // 2
+                    pred_slice = pred[0, 0, :, :, mid_d]
+                    tgt_slice = tgt_vol[0, 0, :, :, mid_d]
+                    
+                    pred_slice_01 = torch.clamp((pred_slice + 1.0) / 2.0, 0.0, 1.0)
+                    tgt_slice_01 = torch.clamp((tgt_slice + 1.0) / 2.0, 0.0, 1.0)
+                    
+                    # Concat side-by-side: Target (Left) | Prediction (Right)
+                    combined_slice = torch.cat([tgt_slice_01, pred_slice_01], dim=1)
+                    mod_name = self.modalities[tgt_id.item()]
+                    
+                    self.writer.add_image(f'val/target_vs_pred_{mod_name}', combined_slice.unsqueeze(0), self.step)
+
                 cases_evaluated += 1
 
                 print(f'  Case {cases_evaluated}/{self.val_num_cases}: '
