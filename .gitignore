@@ -102,3 +102,4 @@ outputs/
 runs/
 checkpoints/
 *.csv           # Nếu data CSV lớn
+SOTA_models/
