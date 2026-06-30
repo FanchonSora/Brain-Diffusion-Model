@@ -7,7 +7,8 @@ from inspect import isfunction
 from functools import partial
 from torch.utils import data
 from pathlib import Path
-from torch.optim import Adam
+from torch.optim import Adam, AdamW
+from torch.optim.lr_scheduler import LambdaLR
 from torchvision import transforms, utils
 from PIL import Image
 import nibabel as nib
@@ -292,7 +293,9 @@ class Trainer(object):
         save_and_sample_every = 1000,
         results_folder = './results',
         with_condition = False,
-        with_pairwised = False):
+        with_pairwised = False,
+        warmup_steps = 0,
+        min_lr_ratio = 0.01):
         super().__init__()
         self.model = diffusion_model
         self.ema = EMA(ema_decay)
@@ -310,8 +313,18 @@ class Trainer(object):
 
         self.ds = dataset
         self.dl = cycle(data.DataLoader(self.ds, batch_size = train_batch_size, shuffle=True, num_workers=2, pin_memory=True))
-        self.opt = Adam(diffusion_model.parameters(), lr=train_lr)
+        self.opt = AdamW(diffusion_model.parameters(), lr=train_lr, weight_decay=0.01)
         self.train_lr = train_lr
+
+        # LR Scheduler: linear warmup + cosine annealing
+        self.scheduler = None
+        if warmup_steps > 0:
+            def lr_lambda(current_step):
+                if current_step < warmup_steps:
+                    return float(current_step) / float(max(1, warmup_steps))
+                progress = float(current_step - warmup_steps) / float(max(1, train_num_steps - warmup_steps))
+                return max(min_lr_ratio, 0.5 * (1.0 + math.cos(math.pi * progress)))
+            self.scheduler = LambdaLR(self.opt, lr_lambda)
         self.train_batch_size = train_batch_size
         self.with_condition = with_condition
 
@@ -358,6 +371,8 @@ class Trainer(object):
             'ema': self.ema_model.state_dict(),
             'opt': self.opt.state_dict()
         }
+        if self.scheduler is not None:
+            data['scheduler'] = self.scheduler.state_dict()
         torch.save(data, str(self.results_folder/ f'model/model-{milestone}.pt'))
 
     def load(self, milestone):
@@ -368,6 +383,8 @@ class Trainer(object):
         self.ema_model.load_state_dict(data['ema'])
         if 'opt' in data:
             self.opt.load_state_dict(data['opt'])
+        if 'scheduler' in data and self.scheduler is not None:
+            self.scheduler.load_state_dict(data['scheduler'])
 
     def train(self):
         backwards = partial(loss_backwards, self.fp16)

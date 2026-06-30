@@ -28,6 +28,6 @@ Modalities: ('t1', 't1ce', 't2', 'flair')
 Dropout prob=0.5, max_missing=2, min_conditions=1
 [UnifiedCrossAttnDataset] TRAIN: 2002 cases, target=random, dropout_prob=0.5
 [UnifiedCrossAttnDataset] EVAL: 250 cases, target=random, dropout_prob=0.0
-Validation enabled: every 10000 steps, 10 cases
+Validation enabled: every 5000 steps, 10 cases
 Loaded pretrained AutoencoderKL from ./results_ae/checkpoints/ae_latest.pt
 Auto-computing scale_factor and shift_factor from AE latent statistics...

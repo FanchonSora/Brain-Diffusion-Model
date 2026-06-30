@@ -6,7 +6,7 @@ import torch.nn.functional as F
 from diffusion_model.trainer_brats import default, extract, noise_like
 
 class LatentGaussianDiffusion(GaussianDiffusion):
-    def __init__(self, denoise_fn, autoencoder, latent_size, latent_depth, scale_factor=1.0, shift_factor=0.0, *args, **kwargs):
+    def __init__(self, denoise_fn, autoencoder, latent_size, latent_depth, scale_factor=1.0, shift_factor=0.0, context_proj_dim=None, *args, **kwargs):
         super().__init__(denoise_fn, *args, **kwargs)
         self.autoencoder = autoencoder
         self.scale_factor = scale_factor
@@ -22,6 +22,17 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         latent_channels = self.autoencoder.latent_channels if hasattr(self.autoencoder, 'latent_channels') else 4
         # Add modality embedding for condition tokens
         self.modality_emb = ModalityEmbedding(num_modalities=4, embed_dim=latent_channels)
+        
+        # Context projection: project latent tokens to higher dimension for richer cross-attention
+        # Without this, context_dim=4 is far too small for meaningful attention patterns
+        if context_proj_dim is not None and context_proj_dim != latent_channels:
+            self.context_proj = nn.Sequential(
+                nn.Linear(latent_channels, context_proj_dim),
+                nn.SiLU(),
+                nn.Linear(context_proj_dim, context_proj_dim),
+            )
+        else:
+            self.context_proj = None
 
     @torch.no_grad()
     def encode(self, x):
@@ -83,12 +94,28 @@ class LatentGaussianDiffusion(GaussianDiffusion):
             latent_k_emb = self.modality_emb(latent_k, safe_cond_ids[:, k])
             latents_with_emb.append(latent_k_emb)
             
-        latent_c = torch.stack(latents_with_emb, dim=1) # [B, K, C_lat, d, h, w]
+        latent_c = torch.stack(latents_with_emb, dim=1) # [B, K, C_lat, h, w, d]
+        
+        # Spatial pooling to reduce context token count
+        # Full resolution (48x48x36 = 82K tokens/modality) causes OOM with multi-head attention
+        # Pool to 1/4 resolution (12x12x9 = 1296 tokens/modality) matching bottleneck size
+        pool_h, pool_w, pool_d = max(h // 4, 1), max(w // 4, 1), max(d // 4, 1)
+        pooled = []
+        for k in range(K):
+            lk = latent_c[:, k]  # [B, C_lat, h, w, d]
+            lk = F.adaptive_avg_pool3d(lk, (pool_h, pool_w, pool_d))
+            pooled.append(lk)
+        latent_c = torch.stack(pooled, dim=1)
+        h, w, d = pool_h, pool_w, pool_d
         
         # Flatten to tokens
-        # [B, K, C_lat, h, w, d] -> [B, K, C_lat, h*w*d] -> [B, K*h*w*d, C_lat]
+        # [B, K, C_lat, h, w, d] -> [B, K*h*w*d, C_lat]
         latent_c_flat = latent_c.view(B, K, C_lat, -1).transpose(2, 3).contiguous()
         latent_c_flat = latent_c_flat.view(B, K * h * w * d, C_lat)
+        
+        # Project context tokens to higher dimension for richer cross-attention
+        if self.context_proj is not None:
+            latent_c_flat = self.context_proj(latent_c_flat)
         
         # Prepare context_mask
         mask_expanded = cond_padding_mask.unsqueeze(-1).expand(B, K, h * w * d)
@@ -181,7 +208,7 @@ class LatentGaussianDiffusion(GaussianDiffusion):
             
             # predict
             model_mean, _, model_log_variance = self.p_mean_variance(
-                x=img, t=t, context=context, context_mask=context_mask, target_id=target_id, clip_denoised=False
+                x=img, t=t, context=context, context_mask=context_mask, target_id=target_id, clip_denoised=True
             )
             
             noise = noise_like(img.shape, device, False)
@@ -189,5 +216,54 @@ class LatentGaussianDiffusion(GaussianDiffusion):
             img = model_mean + nonzero_mask * (0.5 * model_log_variance).exp() * noise
 
         # Decode latent
+        image_samples = self.decode(img)
+        return image_samples
+
+    @torch.no_grad()
+    def ddim_sample(self, batch_size=1, target_id=None, cond_volumes=None, cond_ids=None,
+                    cond_padding_mask=None, ddim_steps=50, eta=0.0):
+        import numpy as np
+        context, context_mask = self._prepare_context(cond_volumes, cond_ids, cond_padding_mask)
+        
+        latent_shape = (batch_size, self.channels, self.latent_size, self.latent_size, self.latent_depth)
+        device = self.betas.device
+        
+        # Create DDIM timestep subsequence (evenly spaced, descending)
+        ddim_timesteps = np.linspace(0, self.num_timesteps - 1, ddim_steps, dtype=np.int64)
+        ddim_timesteps = np.flip(ddim_timesteps).copy()
+        
+        alphas_cumprod = self.alphas_cumprod
+        img = torch.randn(latent_shape, device=device)
+        
+        from tqdm import tqdm
+        for i in tqdm(range(len(ddim_timesteps)), desc='DDIM sampling'):
+            t_idx = int(ddim_timesteps[i])
+            t_batch = torch.full((batch_size,), t_idx, device=device, dtype=torch.long)
+            
+            # Predict noise
+            noise_pred = self.denoise_fn(img, t_batch, context=context,
+                                         context_mask=context_mask, target_id=target_id)
+            
+            # Get alpha values
+            alpha_t = alphas_cumprod[t_idx]
+            if i < len(ddim_timesteps) - 1:
+                alpha_t_prev = alphas_cumprod[int(ddim_timesteps[i + 1])]
+            else:
+                alpha_t_prev = torch.tensor(1.0, device=device)
+            
+            # Predict x0
+            x0_pred = (img - torch.sqrt(1 - alpha_t) * noise_pred) / torch.sqrt(alpha_t)
+            x0_pred = torch.clamp(x0_pred, -1.0, 1.0)
+            
+            # DDIM update
+            sigma = eta * torch.sqrt(
+                (1 - alpha_t_prev) / (1 - alpha_t + 1e-8) * (1 - alpha_t / (alpha_t_prev + 1e-8))
+            )
+            dir_xt = torch.sqrt(torch.clamp(1 - alpha_t_prev - sigma**2, min=0)) * noise_pred
+            noise = torch.randn_like(img) if (eta > 0 and i < len(ddim_timesteps) - 1) else 0
+            
+            img = torch.sqrt(alpha_t_prev) * x0_pred + dir_xt + sigma * noise
+        
+        # Decode latent to pixel space
         image_samples = self.decode(img)
         return image_samples

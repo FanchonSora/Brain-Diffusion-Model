@@ -96,7 +96,7 @@ class UnifiedUNetModel(nn.Module):
         use_new_attention_order=False,
         use_cross_attention_in_output=True,
         use_gating=True,
-        use_mamba=True,
+        use_mamba=False,
     ):
         super().__init__()
         if num_heads_upsample == -1:
@@ -378,7 +378,7 @@ def create_unified_model(
     num_modalities=NUM_MODALITIES,
     use_cross_attention_in_output=True,
     use_gating=True,
-    use_mamba=True,
+    use_mamba=False,
 ):
     if channel_mult == "":
         if image_size == 512:

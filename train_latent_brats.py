@@ -10,7 +10,6 @@ from functools import partial
 import nibabel as nib
 import json
 import datetime
-
 from skimage.metrics import structural_similarity
 from generative.networks.nets import AutoencoderKL
 from dataset_unified_latent import build_unified_dataloader, ALL_MODALITIES, MODALITY_TO_ID
@@ -18,9 +17,7 @@ from diffusion_model.latent_trainer import LatentGaussianDiffusion
 from diffusion_model.unet_brats import create_unified_model
 from diffusion_model.trainer_brats import Trainer, loss_backwards
 
-# ============================================================
-# Validation metrics (lightweight, no full evaluation suite)
-# ============================================================
+# Validation metrics 
 
 def compute_val_metrics(pred: torch.Tensor, target: torch.Tensor):
     """
@@ -129,12 +126,13 @@ class UnifiedTrainer(Trainer):
                 c_ids = cond_ids[b_idx:b_idx+1]              # [1, K]
                 c_mask = cond_padding_mask[b_idx:b_idx+1]     # [1, K]
 
-                pred = self.ema_model.sample(
+                pred = self.ema_model.ddim_sample(
                     batch_size=1,
                     target_id=tgt_id,
                     cond_volumes=c_vol,
                     cond_ids=c_ids,
                     cond_padding_mask=c_mask,
+                    ddim_steps=50,
                 )
 
                 mae, mse, psnr, ssim = compute_val_metrics(pred, tgt_vol)
@@ -143,31 +141,26 @@ class UnifiedTrainer(Trainer):
                 all_psnr.append(psnr)
                 all_ssim.append(ssim)
                 
-                # Log the first case image to TensorBoard for visual inspection
-                if cases_evaluated == 0:
-                    D = tgt_vol.shape[-1]
-                    mid_d = D // 2
-                    pred_slice = pred[0, 0, :, :, mid_d]
-                    tgt_slice = tgt_vol[0, 0, :, :, mid_d]
-                    
-                    pred_slice_01 = torch.clamp((pred_slice + 1.0) / 2.0, 0.0, 1.0)
-                    tgt_slice_01 = torch.clamp((tgt_slice + 1.0) / 2.0, 0.0, 1.0)
-                    
-                    # Concat side-by-side: Target (Left) | Prediction (Right)
-                    combined_slice = torch.cat([tgt_slice_01, pred_slice_01], dim=1)
-                    mod_name = self.modalities[tgt_id.item()]
-                    
-                    self.writer.add_image(f'val/target_vs_pred_{mod_name}', combined_slice.unsqueeze(0), self.step)
+                D = tgt_vol.shape[-1]
+                mid_d = D // 2
+                pred_slice = pred[0, 0, :, :, mid_d]
+                tgt_slice = tgt_vol[0, 0, :, :, mid_d]
+                
+                pred_slice_01 = torch.clamp((pred_slice + 1.0) / 2.0, 0.0, 1.0)
+                tgt_slice_01 = torch.clamp((tgt_slice + 1.0) / 2.0, 0.0, 1.0)
+                
+                combined_slice = torch.cat([tgt_slice_01, pred_slice_01], dim=1)
+                mod_name = self.modalities[tgt_id.item()]
+                
+                self.writer.add_image(f'val/case_{cases_evaluated}_target_vs_pred_{mod_name}', combined_slice.unsqueeze(0), self.step)
 
                 cases_evaluated += 1
 
                 print(f'  Case {cases_evaluated}/{self.val_num_cases}: '
                       f'MAE={mae:.4f}  PSNR={psnr:.2f}dB  SSIM={ssim:.4f}')
 
-            # Free GPU memory between batches
             torch.cuda.empty_cache()
 
-        # Aggregate
         metrics = {
             'step': self.step,
             'timestamp': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
@@ -178,13 +171,11 @@ class UnifiedTrainer(Trainer):
             'ssim': float(np.mean(all_ssim)),
         }
 
-        # Log to TensorBoard
         self.writer.add_scalar('val/mae', metrics['mae'], self.step)
         self.writer.add_scalar('val/mse', metrics['mse'], self.step)
         self.writer.add_scalar('val/psnr', metrics['psnr'], self.step)
         self.writer.add_scalar('val/ssim', metrics['ssim'], self.step)
 
-        # Track best
         is_best = False
         if self.val_history['best'] is None or metrics['psnr'] > self.val_history['best']['psnr']:
             self.val_history['best'] = metrics.copy()
@@ -192,13 +183,11 @@ class UnifiedTrainer(Trainer):
             # Save best model
             self.save('best_val')
 
-        # Append to history
         metrics_with_best = metrics.copy()
         metrics_with_best['is_best'] = is_best
         self.val_history['history'].append(metrics_with_best)
         self._save_val_history()
 
-        # Print summary
         print(f'\n--- Validation Summary (step {self.step}) ---')
         print(f'  MAE:  {metrics["mae"]:.4f}')
         print(f'  MSE:  {metrics["mse"]:.4f}')
@@ -261,6 +250,11 @@ class UnifiedTrainer(Trainer):
                 self.opt.step()
                 self.opt.zero_grad()
                 
+                # Step LR scheduler
+                if self.scheduler is not None:
+                    self.scheduler.step()
+                    self.writer.add_scalar("learning_rate", self.opt.param_groups[0]['lr'], self.step)
+                
                 if self.step % self.update_ema_every == 0:
                     self.step_ema()
                     
@@ -287,12 +281,13 @@ class UnifiedTrainer(Trainer):
                         # For visualization, generate each modality given the conditions
                         tgt_id = torch.tensor([mod_idx], dtype=torch.long, device="cuda")
                         
-                        img = self.ema_model.sample(
+                        img = self.ema_model.ddim_sample(
                             batch_size=1,
                             target_id=tgt_id,
                             cond_volumes=cond_volumes,
                             cond_ids=cond_ids,
                             cond_padding_mask=cond_padding_mask,
+                            ddim_steps=50,
                         )
                         
                         img = torch.squeeze(img)
@@ -372,7 +367,7 @@ def main():
     parser.add_argument('--batchsize', type=int, default=2)
     parser.add_argument('--epochs', type=int, default=100000)
     parser.add_argument('--timesteps', type=int, default=1000)
-    parser.add_argument('--train_lr', type=float, default=2e-5)
+    parser.add_argument('--train_lr', type=float, default=1e-4)
     parser.add_argument('--save_and_sample_every', type=int, default=1000)
     parser.add_argument('--validate_every', type=int, default=10000,
                         help='Run validation every N steps (0 to disable)')
@@ -481,12 +476,16 @@ def main():
     # 4. UNet Model
     unet = create_unified_model(
         image_size=latent_size,
-        num_channels=64,
+        num_channels=128,
         num_res_blocks=2,
-        in_channels=ld,       # Single target modality
+        in_channels=ld,
         out_channels=ld,
-        context_dim=ld,       # Cross-attention context
+        context_dim=128,       # Projected context dimension (was 4, far too small)
         use_fp16=False,
+        attention_resolutions="12",  # Enable self-attention at ds=4 (spatial 12x12x9)
+        num_head_channels=64,         # Multi-head attention: 8 heads at bottleneck
+        use_mamba=False,              # Standard cross-attention for better context capture
+        use_gating=True,              # Modality importance gating
     ).cuda()
 
     # 5. Diffusion
@@ -497,11 +496,12 @@ def main():
         latent_depth=latent_depth,
         scale_factor=scale_factor,
         shift_factor=shift_factor,
+        context_proj_dim=128,   # Project 4D latent tokens → 128D for cross-attention
         image_size=args.input_size,
         depth_size=args.depth_size,
-        channels=ld,  # Operating on single modality
+        channels=ld,
         timesteps=args.timesteps,
-        loss_type='l1',
+        loss_type='l2',         # L2 loss is more stable for diffusion training
         with_condition=True,
     ).cuda()
 
@@ -518,11 +518,13 @@ def main():
         train_batch_size=args.batchsize,
         train_lr=args.train_lr,
         train_num_steps=args.epochs,
-        gradient_accumulate_every=2, # For VRAM limitations
+        gradient_accumulate_every=8,  # Effective batch size = 8 (was 2, too noisy)
         fp16=False,
         save_and_sample_every=args.save_and_sample_every,
         results_folder=args.results_folder,
         with_condition=True,
+        warmup_steps=1000,            # Linear warmup for 1000 steps
+        min_lr_ratio=0.01,            # Cosine decay to 1% of base LR
     )
     def cycle(dl):
         while True:

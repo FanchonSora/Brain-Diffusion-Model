@@ -1,11 +1,3 @@
-# -*- coding:utf-8 -*-
-"""
-Train AutoencoderKL on BraTS 3D MRI volumes.
-Each modality volume is treated as a single-channel 3D image.
-The AE learns to reconstruct individual modality volumes.
-After training, the AE will be frozen and used as the encoder/decoder
-for the Latent Diffusion Model.
-"""
 import os
 import argparse
 import time

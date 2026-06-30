@@ -4,6 +4,10 @@ import numpy as np
 import torch as th
 import torch.nn as nn
 import torch.nn.functional as F
+try:
+    from mamba_ssm import Mamba
+except ImportError:
+    Mamba = None
 
 def checkpoint(func, inputs, params, flag):
     if flag:
@@ -649,11 +653,6 @@ class AdaptiveCrossAttentionBlock(CrossAttentionEnabled):
         out = self.proj_out(attn_out)  # [B, L_q, C]
         out = out.permute(0, 2, 1).reshape(b, c, *spatial)  # [B, C, D, H, W]
         return x + out
-
-try:
-    from mamba_ssm import Mamba
-except ImportError:
-    Mamba = None
 
 class AdaptiveMambaCrossAttentionBlock(CrossAttentionEnabled):
     """
