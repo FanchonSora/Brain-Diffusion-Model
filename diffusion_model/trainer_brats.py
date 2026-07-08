@@ -295,7 +295,8 @@ class Trainer(object):
         with_condition = False,
         with_pairwised = False,
         warmup_steps = 0,
-        min_lr_ratio = 0.01):
+        min_lr_ratio = 0.01,
+        weight_decay = 0.01):
         super().__init__()
         self.model = diffusion_model
         self.ema = EMA(ema_decay)
@@ -313,7 +314,7 @@ class Trainer(object):
 
         self.ds = dataset
         self.dl = cycle(data.DataLoader(self.ds, batch_size = train_batch_size, shuffle=True, num_workers=2, pin_memory=True))
-        self.opt = AdamW(diffusion_model.parameters(), lr=train_lr, weight_decay=0.01)
+        self.opt = AdamW(diffusion_model.parameters(), lr=train_lr, weight_decay=weight_decay)
         self.train_lr = train_lr
 
         # LR Scheduler: linear warmup + cosine annealing

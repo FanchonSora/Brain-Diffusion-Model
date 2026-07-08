@@ -6,6 +6,18 @@
 # Stage 2: Freeze AE, Train Latent Diffusion for cross-synthesis
 # ============================================================
 
+GPU_ID="0" # Default GPU
+while [[ "$#" -gt 0 ]]; do
+    case $1 in
+        -g|--gpu) GPU_ID="$2"; shift ;;
+        *) echo "Unknown parameter: $1"; exit 1 ;;
+    esac
+    shift
+done
+
+echo "Setting CUDA_VISIBLE_DEVICES=$GPU_ID"
+export CUDA_VISIBLE_DEVICES=$GPU_ID
+
 set -e
 VENV="./venv/bin/python"
 DATA_ROOT="dataset/brats2021"

@@ -247,6 +247,11 @@ class UnifiedTrainer(Trainer):
                     
                 average_loss = np.mean(accumulated_loss)
                 self.writer.add_scalar("training_loss", average_loss, self.step)
+                # Log individual composite loss components
+                if hasattr(self.model, '_last_loss_v'):
+                    self.writer.add_scalar("loss/v_mse", self.model._last_loss_v, self.step)
+                    self.writer.add_scalar("loss/eps_mse", self.model._last_loss_eps, self.step)
+                    self.writer.add_scalar("loss/x0_mse", self.model._last_loss_x0, self.step)
                 self.opt.step()
                 self.opt.zero_grad()
                 
@@ -369,7 +374,7 @@ def main():
     parser.add_argument('--timesteps', type=int, default=1000)
     parser.add_argument('--train_lr', type=float, default=1e-4)
     parser.add_argument('--save_and_sample_every', type=int, default=1000)
-    parser.add_argument('--validate_every', type=int, default=10000,
+    parser.add_argument('--validate_every', type=int, default=5000,
                         help='Run validation every N steps (0 to disable)')
     parser.add_argument('--val_num_cases', type=int, default=10,
                         help='Number of validation cases to evaluate each time')
@@ -457,7 +462,7 @@ def main():
     latent_size = args.input_size // downsample_factor
     latent_depth = args.depth_size // downsample_factor
 
-    # 3b. Compute scale_factor and shift_factor from AE latent statistics
+    # Compute scale_factor and shift_factor from AE latent statistics
     if args.scale_factor > 0:
         scale_factor = args.scale_factor
         shift_factor = args.shift_factor
@@ -501,7 +506,7 @@ def main():
         depth_size=args.depth_size,
         channels=ld,
         timesteps=args.timesteps,
-        loss_type='l2',         # L2 loss is more stable for diffusion training
+        loss_type='l2',         # V-prediction with MSE loss
         with_condition=True,
     ).cuda()
 
@@ -518,13 +523,15 @@ def main():
         train_batch_size=args.batchsize,
         train_lr=args.train_lr,
         train_num_steps=args.epochs,
-        gradient_accumulate_every=8,  # Effective batch size = 8 (was 2, too noisy)
+        gradient_accumulate_every=8, 
         fp16=False,
         save_and_sample_every=args.save_and_sample_every,
         results_folder=args.results_folder,
         with_condition=True,
         warmup_steps=1000,            # Linear warmup for 1000 steps
         min_lr_ratio=0.01,            # Cosine decay to 1% of base LR
+        ema_decay=0.9999,             # Slow EMA update (standard for diffusion, cf. DDPM)
+        weight_decay=1e-3,            # Reduced from 0.01 to prevent cross-attn param decay
     )
     def cycle(dl):
         while True:

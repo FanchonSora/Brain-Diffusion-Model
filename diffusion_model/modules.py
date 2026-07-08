@@ -565,10 +565,6 @@ class AdaptiveCrossAttentionBlock(CrossAttentionEnabled):
         self.proj_out = zero_module(nn.Linear(channels, channels))
         # --- Modality Importance Gating (the novelty component) ---
         if self.use_gating:
-            # Small MLP: given pooled query features, predict importance
-            # weights for each modality.
-            # Input: [B, channels] (pooled query)
-            # Output: [B, num_modalities] (un-normalized weights)
             self.gate_mlp = nn.Sequential(
                 nn.Linear(channels, channels // 4),
                 nn.SiLU(),
@@ -609,13 +605,58 @@ class AdaptiveCrossAttentionBlock(CrossAttentionEnabled):
         v = self.to_v(ctx_normed)  # [B, L_kv, C]
         # ---- Modality Importance Gating ----
         if self.use_gating and hasattr(self, 'gate_mlp'):
-            # Global average pool of query features → [B, C]
-            q_pooled = q.mean(dim=1)
-            # Predict gating weights → [B, num_modalities]
-            gate_logits = self.gate_mlp(q_pooled)
-            gate_weights = th.softmax(gate_logits, dim=-1)
-            # Store for logging/visualization if needed
+            L_kv = v.shape[1]
+            
+            # Compute gating weights for ALL possible modalities
+            q_pooled = q.mean(dim=1)  # [B, C]
+            gate_logits = self.gate_mlp(q_pooled) 
+            if context_mask is not None:
+                valid_counts = context_mask.float().sum(dim=1)  # [B]
+                K_actual = max(1, int(valid_counts.max().item() / max(1, L_kv)) * self.num_modalities)
+                K_inferred = self.num_modalities  # default
+                for k_try in range(1, self.num_modalities + 1):
+                    if L_kv % k_try == 0:
+                        tokens_per = L_kv // k_try
+                        # Check if first tokens_per are all True and pattern repeats
+                        if context_mask.shape[1] >= tokens_per:
+                            first_valid = context_mask[0, :tokens_per].all().item()
+                            if first_valid:
+                                K_inferred = k_try
+                # Use K_inferred for splitting
+                K_actual = K_inferred
+            else:
+                K_actual = self.num_modalities
+            
+            tokens_per_mod = L_kv // max(K_actual, 1)
+            
+            # Only use gate weights for the K active modalities
+            # Select first K gate logits and apply softmax only over those
+            gate_active = gate_logits[:, :K_actual]  # [B, K_actual]
+            gate_weights = th.softmax(gate_active, dim=-1)  # [B, K_actual]
+            
+            # Store for logging/visualization
             self._last_gate_weights = gate_weights.detach()
+
+            # Build per-token weight vector: [B, L_kv, 1]
+            token_weight_parts = []
+            for m in range(K_actual):
+                w = gate_weights[:, m:m+1]  # [B, 1]
+                # Scale by K_actual so softmax weights (avg ~1/K) don't shrink signal
+                w = (w * K_actual).unsqueeze(1).expand(b, tokens_per_mod, 1)
+                token_weight_parts.append(w)
+            token_weights = th.cat(token_weight_parts, dim=1)  # [B, K_actual*tokens_per_mod, 1]
+
+            # Handle remainder tokens if L_kv not evenly divisible
+            assigned = tokens_per_mod * K_actual
+            if assigned < L_kv:
+                remainder = L_kv - assigned
+                last_w = gate_weights[:, -1:] * K_actual
+                last_w = last_w.unsqueeze(1).expand(b, remainder, 1)
+                token_weights = th.cat([token_weights, last_w], dim=1)
+
+            # Weight value tokens per-modality
+            v = v * token_weights  # [B, L_kv, C]
+
         # ---- Reshape for multi-head attention ----
         # [B, L, C] → [B, num_heads, L, head_dim]
         q = q.view(b, -1, self.num_heads, self.head_dim).transpose(1, 2)
@@ -625,10 +666,8 @@ class AdaptiveCrossAttentionBlock(CrossAttentionEnabled):
         attn_mask = None
         if context_mask is not None:
             # context_mask: [B, L_kv] bool, True = valid
-            # SDPA with bool mask: True = attend, False = ignore
             attn_mask = context_mask[:, None, None, :]  # [B, 1, 1, L_kv]
         # ---- Scaled Dot-Product Attention ----
-        # Automatically uses FlashAttention v2 or memory-efficient when available
         attn_out = F.scaled_dot_product_attention(
             q, k, v,
             attn_mask=attn_mask,
@@ -637,18 +676,6 @@ class AdaptiveCrossAttentionBlock(CrossAttentionEnabled):
         # ---- Reshape back ----
         # [B, num_heads, L_q, head_dim] → [B, L_q, C]
         attn_out = attn_out.transpose(1, 2).contiguous().view(b, spatial_len, c)
-        # ---- Apply gating (modulate attention output) ----
-        if self.use_gating and hasattr(self, 'gate_mlp'):
-            # gate_weights: [B, num_modalities] — learned per-modality importance
-            # Use sigmoid instead of softmax mean (which collapses to ~1.0)
-            # to allow independent per-modality scaling.
-            gate_scale = th.sigmoid(gate_logits)  # [B, num_modalities]
-            # Average the gate values to produce a scalar scale per sample
-            # This allows the model to suppress or boost overall cross-attention
-            gate_scale = gate_scale.mean(dim=-1, keepdim=True).unsqueeze(1)  # [B, 1, 1]
-            # Scale by 2.0 so the range is ~[0, 2] instead of [0, 1]
-            # This allows both suppression and amplification of attention output
-            attn_out = attn_out * (gate_scale * 2.0)
         # ---- Output projection + residual ----
         out = self.proj_out(attn_out)  # [B, L_q, C]
         out = out.permute(0, 2, 1).reshape(b, c, *spatial)  # [B, C, D, H, W]
@@ -672,13 +699,9 @@ class AdaptiveMambaCrossAttentionBlock(CrossAttentionEnabled):
         self.context_dim = context_dim
         self.use_checkpoint = use_checkpoint
         self.use_gating = use_gating
-
         self.norm_q = normalization(channels)
         self.norm_kv = nn.LayerNorm(context_dim)
-        
-        # Project context to same channel dim
         self.to_kv = nn.Linear(context_dim, channels)
-        
         if Mamba is not None:
             self.mamba = Mamba(
                 d_model=channels,
@@ -687,11 +710,8 @@ class AdaptiveMambaCrossAttentionBlock(CrossAttentionEnabled):
                 expand=2,
             )
         else:
-            # Fallback if mamba is not installed yet
             self.mamba = nn.Identity()
-
         self.proj_out = zero_module(nn.Linear(channels, channels))
-        
         if self.use_gating:
             self.gate_mlp = nn.Sequential(
                 nn.Linear(channels, channels // 4),
@@ -722,7 +742,6 @@ class AdaptiveMambaCrossAttentionBlock(CrossAttentionEnabled):
         kv = self.to_kv(ctx_normed) # [B, L_kv, C]
         
         # Cross-Attention via sequence concatenation
-        # Context acts as a prefix for the Mamba state to condition generation
         concat_seq = th.cat([kv, q], dim=1) # [B, L_kv + L_q, C]
         
         # Mamba forward (O(N) global mixing)
