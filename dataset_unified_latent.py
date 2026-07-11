@@ -14,6 +14,51 @@ ALL_MODALITIES: Tuple[str, ...] = ('t1', 't1ce', 't2', 'flair')
 MODALITY_TO_ID: Dict[str, int] = {mod: i for i, mod in enumerate(ALL_MODALITIES)}
 NUM_MODALITIES: int = len(ALL_MODALITIES)
 
+
+def to_model_layout(volume):
+    """Convert volumes from storage order [H, W, D] to model order [D, H, W]."""
+    if torch.is_tensor(volume):
+        tensor = volume.contiguous()
+        if tensor.ndim == 3:
+            return tensor.permute(2, 0, 1).contiguous()
+        if tensor.ndim == 4:
+            return tensor.permute(0, 3, 1, 2).contiguous()
+        if tensor.ndim == 5:
+            return tensor.permute(0, 1, 4, 2, 3).contiguous()
+        raise ValueError(f"Unsupported tensor rank for to_model_layout: {tensor.ndim}")
+
+    array = np.asarray(volume)
+    if array.ndim == 3:
+        return np.transpose(array, (2, 0, 1)).astype(np.float32, copy=False)
+    if array.ndim == 4:
+        return np.transpose(array, (0, 3, 1, 2)).astype(np.float32, copy=False)
+    if array.ndim == 5:
+        return np.transpose(array, (0, 1, 4, 2, 3)).astype(np.float32, copy=False)
+    raise ValueError(f"Unsupported array rank for to_model_layout: {array.ndim}")
+
+
+def to_storage_layout(volume):
+    """Convert volumes from model order [D, H, W] back to storage order [H, W, D]."""
+    if torch.is_tensor(volume):
+        tensor = volume.contiguous()
+        if tensor.ndim == 3:
+            return tensor.permute(1, 2, 0).contiguous()
+        if tensor.ndim == 4:
+            return tensor.permute(0, 2, 3, 1).contiguous()
+        if tensor.ndim == 5:
+            return tensor.permute(0, 1, 3, 4, 2).contiguous()
+        raise ValueError(f"Unsupported tensor rank for to_storage_layout: {tensor.ndim}")
+
+    array = np.asarray(volume)
+    if array.ndim == 3:
+        return np.transpose(array, (1, 2, 0)).astype(np.float32, copy=False)
+    if array.ndim == 4:
+        return np.transpose(array, (0, 2, 3, 1)).astype(np.float32, copy=False)
+    if array.ndim == 5:
+        return np.transpose(array, (0, 1, 3, 4, 2)).astype(np.float32, copy=False)
+    raise ValueError(f"Unsupported array rank for to_storage_layout: {array.ndim}")
+
+
 class UnifiedCrossAttentionDataset(Dataset):
     def __init__(
         self,
@@ -126,12 +171,12 @@ class UnifiedCrossAttentionDataset(Dataset):
         img_norm = img_norm * 2.0 - 1.0
         return img_norm.astype(np.float32)
 
-    def _process_volume(self, img: np.ndarray) -> np.ndarray:
-        """Resize + normalize a single 3D volume → [H, W, D]."""
+    def _process_volume(self, img: np.ndarray):
+        """Resize + normalize a single 3D volume and convert to model layout [D, H, W]."""
         img = self.resize_img(img)
         if self.normalize:
             img = self.normalize_img(img)
-        return img
+        return to_model_layout(img)
 
     # Target sampling & modality dropout logic
     def _sample_target(self) -> str:
@@ -183,10 +228,9 @@ class UnifiedCrossAttentionDataset(Dataset):
         cond_modalities_full = [m for m in self.modalities if m != target_mod]
         # 4. Apply modality dropout to conditions
         cond_modalities_surviving = self._apply_condition_dropout(cond_modalities_full)
-        # 5. Prepare target tensor: [1, H, W, D]
+        # 5. Prepare target tensor: [1, D, H, W]
         target_vol = all_volumes[target_mod]
         target_tensor = torch.tensor(target_vol, dtype=torch.float32)
-        # [H, W, D] → [1, H, W, D]
         target_tensor = target_tensor.unsqueeze(0).contiguous()
         # 6. Prepare condition tensors and IDs
         cond_tensors = []
@@ -194,13 +238,13 @@ class UnifiedCrossAttentionDataset(Dataset):
         for mod in cond_modalities_surviving:
             vol = all_volumes[mod]
             t = torch.tensor(vol, dtype=torch.float32)
-            t = t.unsqueeze(0).contiguous()  # [1, H, W, D] - same axis order as AE training
+            t = t.unsqueeze(0).contiguous()  # [1, D, H, W]
             cond_tensors.append(t)
             cond_ids.append(MODALITY_TO_ID[mod])
         if len(cond_tensors) > 0:
-            cond_volumes = torch.cat(cond_tensors, dim=0)  # [K, H, W, D]
+            cond_volumes = torch.cat(cond_tensors, dim=0)  # [K, D, H, W]
         else:
-            cond_volumes = torch.zeros(0, self.input_size, self.input_size, self.depth_size, dtype=torch.float32)
+            cond_volumes = torch.zeros(0, self.depth_size, self.input_size, self.input_size, dtype=torch.float32)
         cond_ids_tensor = torch.tensor(cond_ids, dtype=torch.long)
         # 7. Build a fixed-size mask over the original 3 condition slots
         cond_mask = torch.zeros(len(cond_modalities_full), dtype=torch.float32)
@@ -225,11 +269,17 @@ class UnifiedCrossAttentionDataset(Dataset):
         max_k = max(max_k, 1)
         # Get spatial dims from first item
         sample = batch[0]
-        _, H, W, D = sample['target_volume'].shape
+        target_shape = sample['target_volume'].shape
+        if len(target_shape) == 4:
+            _, D, H, W = target_shape
+        elif len(target_shape) == 5:
+            _, _, D, H, W = target_shape
+        else:
+            raise ValueError(f"Unsupported target_volume shape for collate_fn: {target_shape}")
         # Pre-allocate padded tensors
-        target_volumes = torch.stack([item['target_volume'] for item in batch], dim=0)   # [B, 1, H, W, D]
+        target_volumes = torch.stack([item['target_volume'] for item in batch], dim=0)   # [B, 1, D, H, W]
         target_ids = torch.tensor([item['target_id'] for item in batch], dtype=torch.long)  # [B]
-        cond_volumes_padded = torch.zeros(batch_size, max_k, H, W, D, dtype=torch.float32)
+        cond_volumes_padded = torch.zeros(batch_size, max_k, D, H, W, dtype=torch.float32)
         cond_ids_padded = torch.full((batch_size, max_k), fill_value=-1, dtype=torch.long)
         cond_padding_mask = torch.zeros(batch_size, max_k, dtype=torch.bool)  # True = valid
         for i, item in enumerate(batch):

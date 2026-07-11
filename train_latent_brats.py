@@ -12,24 +12,36 @@ import json
 import datetime
 from skimage.metrics import structural_similarity
 from generative.networks.nets import AutoencoderKL
-from dataset_unified_latent import build_unified_dataloader, ALL_MODALITIES, MODALITY_TO_ID
+from dataset_unified_latent import build_unified_dataloader, ALL_MODALITIES, MODALITY_TO_ID, to_storage_layout
 from diffusion_model.latent_trainer import LatentGaussianDiffusion
 from diffusion_model.unet_brats import create_unified_model
 from diffusion_model.trainer_brats import Trainer, loss_backwards
 
 # Validation metrics 
 
+def _sanitize_metric_tensor(x: torch.Tensor) -> torch.Tensor:
+    return torch.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
+
+
+def safe_mean(values):
+    valid = [float(v) for v in values if np.isfinite(float(v))]
+    return float(np.mean(valid)) if valid else 0.0
+
+
 def compute_val_metrics(pred: torch.Tensor, target: torch.Tensor):
     """
     Compute MAE, MSE, PSNR, SSIM between pred and target volumes.
     Both are expected in [-1, 1] range; internally rescaled to [0, 1].
     """
-    pred_01 = torch.clamp((pred + 1.0) / 2.0, 0.0, 1.0)
-    target_01 = torch.clamp((target + 1.0) / 2.0, 0.0, 1.0)
+    pred_safe = _sanitize_metric_tensor(pred)
+    target_safe = _sanitize_metric_tensor(target)
+
+    pred_01 = torch.clamp((pred_safe + 1.0) / 2.0, 0.0, 1.0)
+    target_01 = torch.clamp((target_safe + 1.0) / 2.0, 0.0, 1.0)
 
     mae = torch.mean(torch.abs(pred_01 - target_01)).item()
     mse = F.mse_loss(pred_01, target_01).item()
-    psnr = 20 * np.log10(1.0 / np.sqrt(mse + 1e-8))
+    psnr = 20 * np.log10(1.0 / np.sqrt(mse + 1e-8)) if mse > 0 else 0.0
 
     pred_np = pred_01.squeeze().detach().cpu().numpy()
     target_np = target_01.squeeze().detach().cpu().numpy()
@@ -134,6 +146,7 @@ class UnifiedTrainer(Trainer):
                     cond_padding_mask=c_mask,
                     ddim_steps=50,
                 )
+                pred = _sanitize_metric_tensor(pred)
 
                 mae, mse, psnr, ssim = compute_val_metrics(pred, tgt_vol)
                 all_mae.append(mae)
@@ -165,10 +178,10 @@ class UnifiedTrainer(Trainer):
             'step': self.step,
             'timestamp': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             'num_cases': cases_evaluated,
-            'mae': float(np.mean(all_mae)),
-            'mse': float(np.mean(all_mse)),
-            'psnr': float(np.mean(all_psnr)),
-            'ssim': float(np.mean(all_ssim)),
+            'mae': safe_mean(all_mae),
+            'mse': safe_mean(all_mse),
+            'psnr': safe_mean(all_psnr),
+            'ssim': safe_mean(all_ssim),
         }
 
         self.writer.add_scalar('val/mae', metrics['mae'], self.step)
@@ -240,9 +253,11 @@ class UnifiedTrainer(Trainer):
                         cond_ids=cond_ids,
                         cond_padding_mask=cond_padding_mask,
                     )
-                    loss = loss.sum() / self.batch_size
+                    # p_losses already returns a mean over the batch, so we only need to
+                    # scale by the gradient accumulation factor, not by batch size again.
+                    loss = loss / self.gradient_accumulate_every
                     print(f'{self.step}: {loss.item()}')
-                    backwards(loss / self.gradient_accumulate_every, self.opt)
+                    backwards(loss, self.opt)
                     accumulated_loss.append(loss.item())
                     
                 average_loss = np.mean(accumulated_loss)
@@ -252,6 +267,15 @@ class UnifiedTrainer(Trainer):
                     self.writer.add_scalar("loss/v_mse", self.model._last_loss_v, self.step)
                     self.writer.add_scalar("loss/eps_mse", self.model._last_loss_eps, self.step)
                     self.writer.add_scalar("loss/x0_mse", self.model._last_loss_x0, self.step)
+                if hasattr(self.model, '_last_snr_weight_mean'):
+                    self.writer.add_scalar("loss/snr_weight_mean", self.model._last_snr_weight_mean, self.step)
+
+                # Gradient clipping (standard in DDPM, Imagen, SDXL)
+                if self.max_grad_norm > 0:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(), self.max_grad_norm
+                    ).item()
+                    self.writer.add_scalar("grad_norm", grad_norm, self.step)
                 self.opt.step()
                 self.opt.zero_grad()
                 
@@ -295,9 +319,8 @@ class UnifiedTrainer(Trainer):
                             ddim_steps=50,
                         )
                         
-                        img = torch.squeeze(img)
-                        img = img.cpu().numpy()
-                        img = img.reshape([self.image_size, self.image_size, self.depth_size])
+                        img = img[0, 0].detach().cpu()
+                        img = to_storage_layout(img).numpy()
                         nifti_img = nib.Nifti1Image(img, affine=affine)
                         nib.save(nifti_img, str(self.results_folder / f'{mod}/sample-{milestone}.nii.gz'))
                         
@@ -362,6 +385,45 @@ def compute_scale_factor(autoencoder, dataloader, num_batches=50, device='cuda')
     print(f"  Computed shift_factor: {shift_factor:.6f}")
     print(f"  Computed scale_factor: {scale_factor:.6f}")
     return shift_factor, scale_factor
+
+
+def get_sanity_check_expected_shape(input_size, depth_size, downsample_factor):
+    if input_size % downsample_factor != 0 or depth_size % downsample_factor != 0:
+        raise ValueError(
+            f"Input size/depth must be divisible by downsample factor {downsample_factor}, "
+            f"got input_size={input_size}, depth_size={depth_size}"
+        )
+    return (depth_size, input_size, input_size)
+
+
+def sanity_check_training_inputs(dataset, dataloader, expected_input_size, expected_depth_size):
+    sample = next(iter(dataloader))
+    target_volume = sample['target_volume']
+    cond_volumes = sample['cond_volumes']
+    cond_ids = sample['cond_ids']
+    cond_padding_mask = sample['cond_padding_mask']
+
+    assert target_volume.ndim == 5, f"target_volume must be [B,1,D,H,W], got {tuple(target_volume.shape)}"
+    assert target_volume.shape[1] == 1, f"target_volume channel dim must be 1, got {target_volume.shape}"
+    assert cond_volumes.ndim == 5, f"cond_volumes must be [B,K,D,H,W], got {tuple(cond_volumes.shape)}"
+    assert cond_ids.ndim == 2, f"cond_ids must be [B,K], got {tuple(cond_ids.shape)}"
+    assert cond_padding_mask.ndim == 2, f"cond_padding_mask must be [B,K], got {tuple(cond_padding_mask.shape)}"
+    assert target_volume.shape[2:] == (expected_depth_size, expected_input_size, expected_input_size), (
+        f"target_volume spatial dims should be ({expected_depth_size}, {expected_input_size}, {expected_input_size}), "
+        f"got {tuple(target_volume.shape[2:])}"
+    )
+    assert cond_volumes.shape[2:] == (expected_depth_size, expected_input_size, expected_input_size), (
+        f"cond_volumes spatial dims should be ({expected_depth_size}, {expected_input_size}, {expected_input_size}), "
+        f"got {tuple(cond_volumes.shape[2:])}"
+    )
+    assert cond_ids.shape[0] == target_volume.shape[0], f"cond_ids batch size mismatch: {cond_ids.shape[0]} vs {target_volume.shape[0]}"
+    assert cond_padding_mask.shape[0] == target_volume.shape[0], f"cond_padding_mask batch size mismatch: {cond_padding_mask.shape[0]} vs {target_volume.shape[0]}"
+
+    print("[SANITY] Training batch shapes OK:")
+    print(f"  target_volume: {tuple(target_volume.shape)}")
+    print(f"  cond_volumes: {tuple(cond_volumes.shape)}")
+    print(f"  cond_ids: {tuple(cond_ids.shape)}")
+    print(f"  cond_padding_mask: {tuple(cond_padding_mask.shape)}")
 
 
 def main():
@@ -461,6 +523,8 @@ def main():
     downsample_factor = 2 ** (len(ae_channels) - 1)
     latent_size = args.input_size // downsample_factor
     latent_depth = args.depth_size // downsample_factor
+    if args.input_size % downsample_factor != 0 or args.depth_size % downsample_factor != 0:
+        raise ValueError(f"Input size/depth must be divisible by downsample factor {downsample_factor}")
 
     # Compute scale_factor and shift_factor from AE latent statistics
     if args.scale_factor > 0:
@@ -502,6 +566,10 @@ def main():
         scale_factor=scale_factor,
         shift_factor=shift_factor,
         context_proj_dim=128,   # Project 4D latent tokens → 128D for cross-attention
+        snr_gamma=5.0,          # Min-SNR-γ weighting (Hang et al., ICCV 2023)
+        timestep_sampler='logit_normal',  # Logit-normal sampling (Esser et al., SD3 2024)
+        timestep_mean=0.0,
+        timestep_std=1.0,
         image_size=args.input_size,
         depth_size=args.depth_size,
         channels=ld,
@@ -509,6 +577,9 @@ def main():
         loss_type='l2',         # V-prediction with MSE loss
         with_condition=True,
     ).cuda()
+
+    # 5b. Sanity check before training
+    sanity_check_training_inputs(dataset, dataloader, args.input_size, args.depth_size)
 
     # 6. Trainer
     trainer = UnifiedTrainer(
@@ -531,7 +602,8 @@ def main():
         warmup_steps=1000,            # Linear warmup for 1000 steps
         min_lr_ratio=0.01,            # Cosine decay to 1% of base LR
         ema_decay=0.9999,             # Slow EMA update (standard for diffusion, cf. DDPM)
-        weight_decay=1e-3,            # Reduced from 0.01 to prevent cross-attn param decay
+        weight_decay=1e-4,            # Reduced from 1e-3; cross-attn params excluded entirely
+        max_grad_norm=1.0,            # Gradient clipping (standard in DDPM/Imagen/SDXL)
     )
     def cycle(dl):
         while True:

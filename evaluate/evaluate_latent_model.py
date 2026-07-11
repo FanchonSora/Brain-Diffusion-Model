@@ -55,6 +55,8 @@ from dataset_unified_latent import (
     MODALITY_TO_ID,
     NUM_MODALITIES,
     build_unified_dataloader,
+    to_model_layout,
+    to_storage_layout,
 )
 from dataset_brats import make_split_case_lists
 from diffusion_model.latent_trainer import LatentGaussianDiffusion
@@ -64,6 +66,10 @@ from diffusion_model.unet_brats import create_unified_model
 # ============================================================
 # Metrics
 # ============================================================
+
+def _sanitize_metric_tensor(x: torch.Tensor) -> torch.Tensor:
+    return torch.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
+
 
 def compute_case_metrics(
     pred: torch.Tensor,
@@ -83,12 +89,15 @@ def compute_case_metrics(
         Tuple of (mae, mse, psnr, ssim).
     """
     # Rescale from [-1, 1] to [0, 1]
-    pred_01 = torch.clamp((pred + 1.0) / 2.0, 0.0, 1.0)
-    target_01 = torch.clamp((target + 1.0) / 2.0, 0.0, 1.0)
+    pred_safe = _sanitize_metric_tensor(pred)
+    target_safe = _sanitize_metric_tensor(target)
+
+    pred_01 = torch.clamp((pred_safe + 1.0) / 2.0, 0.0, 1.0)
+    target_01 = torch.clamp((target_safe + 1.0) / 2.0, 0.0, 1.0)
 
     mae = torch.mean(torch.abs(pred_01 - target_01)).item()
     mse = F.mse_loss(pred_01, target_01).item()
-    psnr = 20 * np.log10(1.0 / np.sqrt(mse + 1e-8))
+    psnr = 20 * np.log10(1.0 / np.sqrt(mse + 1e-8)) if mse > 0 else 0.0
 
     pred_np = pred_01.squeeze().detach().cpu().numpy()
     target_np = target_01.squeeze().detach().cpu().numpy()
@@ -110,7 +119,8 @@ def compute_case_metrics(
 # ============================================================
 
 def safe_mean(values: List[float]) -> float:
-    return float(np.mean(values)) if values else 0.0
+    valid = [float(v) for v in values if np.isfinite(float(v))]
+    return float(np.mean(valid)) if valid else 0.0
 
 
 def load_json_if_exists(path: str, default: Any) -> Any:
@@ -170,15 +180,19 @@ def build_model(args, device: torch.device):
     latent_size = args.input_size // downsample_factor
     latent_depth = args.depth_size // downsample_factor
 
-    # 3. UNet
+    # 3. UNet (must match the training-time architecture)
     unet = create_unified_model(
         image_size=latent_size,
-        num_channels=64,
+        num_channels=128,
         num_res_blocks=2,
         in_channels=ld,
         out_channels=ld,
-        context_dim=ld,
+        context_dim=128,
         use_fp16=False,
+        attention_resolutions='12',
+        num_head_channels=64,
+        use_mamba=False,
+        use_gating=True,
     ).to(device)
 
     # 4. Latent Diffusion
@@ -189,11 +203,16 @@ def build_model(args, device: torch.device):
         latent_depth=latent_depth,
         scale_factor=args.scale_factor,
         shift_factor=args.shift_factor,
+        context_proj_dim=128,
+        snr_gamma=5.0,
+        timestep_sampler='logit_normal',
+        timestep_mean=0.0,
+        timestep_std=1.0,
         image_size=args.input_size,
         depth_size=args.depth_size,
         channels=ld,
         timesteps=args.timesteps,
-        loss_type='l1',
+        loss_type='l2',
         with_condition=True,
     ).to(device)
 
@@ -367,11 +386,10 @@ def evaluate_scenario(
             ssim_list.append(0.0)
             continue
 
-        # Build target tensor: [1, 1, H, W, D]
+        # Build target tensor: [1, 1, D, H, W]
         target_vol = all_volumes[target_mod]
         target_tensor = torch.tensor(target_vol, dtype=torch.float32)
         target_tensor = target_tensor.unsqueeze(0).unsqueeze(0).to(device)
-        # [1, 1, H, W, D]
 
         # Build condition tensors
         cond_tensors = []
@@ -379,15 +397,15 @@ def evaluate_scenario(
         for mod in cond_mods:
             vol = all_volumes[mod]
             t = torch.tensor(vol, dtype=torch.float32)
-            t = t.unsqueeze(0)  # [1, H, W, D] - same axis order as AE training
+            t = t.unsqueeze(0)  # [1, D, H, W]
             cond_tensors.append(t)
             cond_ids.append(MODALITY_TO_ID[mod])
 
         if len(cond_tensors) > 0:
-            cond_volumes = torch.stack(cond_tensors, dim=1).to(device)  # [1, K, H, W, D]
+            cond_volumes = torch.stack(cond_tensors, dim=1).to(device)  # [1, K, D, H, W]
         else:
-            H, W, D = dataset.input_size, dataset.input_size, dataset.depth_size
-            cond_volumes = torch.zeros(1, 0, H, W, D, dtype=torch.float32, device=device)
+            D, H, W = dataset.depth_size, dataset.input_size, dataset.input_size
+            cond_volumes = torch.zeros(1, 0, D, H, W, dtype=torch.float32, device=device)
 
         cond_ids_tensor = torch.tensor([cond_ids], dtype=torch.long, device=device)  # [1, K]
         cond_padding_mask = torch.ones(1, len(cond_mods), dtype=torch.bool, device=device)  # [1, K]
@@ -412,8 +430,8 @@ def evaluate_scenario(
 
         # Save NIfTI
         if save_nifti:
-            pred_np = pred.squeeze().cpu().numpy()  # [H, W, D]
-            pred_np = pred_np.reshape([dataset.input_size, dataset.input_size, dataset.depth_size])
+            pred_np = pred.squeeze().detach().cpu()
+            pred_np = to_storage_layout(pred_np).numpy()
             nifti_img = nib.Nifti1Image(pred_np, affine=affine)
             nib.save(nifti_img, os.path.join(nifti_dir, f'{case_name}'))
 

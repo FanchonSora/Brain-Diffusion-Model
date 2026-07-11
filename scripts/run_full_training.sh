@@ -62,14 +62,14 @@ $VENV train_latent_brats.py \
     --min_conditions 1 \
     --input_size 192 \
     --depth_size 144 \
-    --batchsize 1 \
+    --batchsize 2 \
     --epochs 100000 \
     --train_lr 1e-4 \
     --results_folder ./results_latent \
     --ae_weights ./results_ae/checkpoints/ae_latest.pt \
     --ae_num_channels 32,64,64 \
     --ae_latent_dim 4 \
-    --validate_every 5000 \
+    --validate_every 2500 \
     --val_num_cases 10
 
 echo "============================================"

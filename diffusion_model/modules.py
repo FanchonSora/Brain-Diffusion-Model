@@ -71,7 +71,12 @@ def mean_flat(tensor):
     return tensor.mean(dim=list(range(1, len(tensor.shape))))
 
 def normalization(channels):
-    return GroupNorm32(32, channels)
+    if channels <= 0:
+        raise ValueError(f"channels must be positive, got {channels}")
+    num_groups = min(32, channels)
+    while num_groups > 1 and channels % num_groups != 0:
+        num_groups -= 1
+    return GroupNorm32(num_groups, channels)
 
 def timestep_embedding(timesteps, dim, max_period=1000):
     """
@@ -666,7 +671,8 @@ class AdaptiveCrossAttentionBlock(CrossAttentionEnabled):
         attn_mask = None
         if context_mask is not None:
             # context_mask: [B, L_kv] bool, True = valid
-            attn_mask = context_mask[:, None, None, :]  # [B, 1, 1, L_kv]
+            # scaled_dot_product_attention expects True to indicate a masked-out position.
+            attn_mask = (~context_mask[:, None, None, :]).bool()  # [B, 1, 1, L_kv]
         # ---- Scaled Dot-Product Attention ----
         attn_out = F.scaled_dot_product_attention(
             q, k, v,

@@ -8,13 +8,17 @@ import numpy as np
 from tqdm import tqdm
 
 class LatentGaussianDiffusion(GaussianDiffusion):
-    def __init__(self, denoise_fn, autoencoder, latent_size, latent_depth, scale_factor=1.0, shift_factor=0.0, context_proj_dim=None, *args, **kwargs):
+    def __init__(self, denoise_fn, autoencoder, latent_size, latent_depth, scale_factor=1.0, shift_factor=0.0, context_proj_dim=None, snr_gamma=5.0, timestep_sampler='logit_normal', timestep_mean=0.0, timestep_std=1.0, *args, **kwargs):
         super().__init__(denoise_fn, *args, **kwargs)
         self.autoencoder = autoencoder
         self.scale_factor = scale_factor
         self.shift_factor = shift_factor
         self.latent_size = latent_size
         self.latent_depth = latent_depth
+        self.snr_gamma = snr_gamma
+        self.timestep_sampler = timestep_sampler
+        self.timestep_mean = timestep_mean
+        self.timestep_std = timestep_std
         for param in self.autoencoder.parameters():
             param.requires_grad = False
         self.autoencoder.eval()
@@ -77,10 +81,10 @@ class LatentGaussianDiffusion(GaussianDiffusion):
             num_active_conditions: K (int) — actual number of condition modalities
         """
         if cond_volumes is None or cond_volumes.shape[1] == 0:
-            return None, None, 0           
-        B, K, H, W, D = cond_volumes.shape
+            return None, None, 0
+        B, K, D, H, W = cond_volumes.shape
         with torch.no_grad():
-            x_in = cond_volumes.view(B*K, 1, H, W, D)
+            x_in = cond_volumes.unsqueeze(2).reshape(B * K, 1, D, H, W)
             latent_c = self.encode(x_in)  # [B*K, C_lat, d, h, w]
         _, C_lat, h, w, d = latent_c.shape
         latent_c = latent_c.view(B, K, C_lat, h, w, d)
@@ -110,16 +114,16 @@ class LatentGaussianDiffusion(GaussianDiffusion):
 
     def p_losses(self, x_start, t, context=None, context_mask=None, target_id=None, noise=None):
         """
-        V-prediction loss (Salimans & Ho 2022, "Progressive Distillation").
+        V-prediction loss with Min-SNR-γ weighting.
         
-        Instead of predicting noise (ε) or clean data (x₀) separately,
-        the model predicts velocity: v = sqrt(α_t) * ε - sqrt(1-α_t) * x₀
+        V-prediction (Salimans & Ho 2022, "Progressive Distillation"):
+        The model predicts velocity: v = sqrt(α_t) * ε - sqrt(1-α_t) * x₀
         
-        Benefits:
-        - Single unified target that naturally handles all noise levels
-        - No conflicting gradients between ε and x₀ objectives
-        - Numerically stable (no division by near-zero sqrt(α))
-        - Standard for cosine schedule (used by SD 2.x, SDXL)
+        Min-SNR-γ weighting (Hang et al., ICCV 2023):
+        Reweights loss per-timestep to eliminate conflicting gradients between
+        high-SNR (easy) and low-SNR (hard) timesteps. For v-prediction:
+            weight_t = min(SNR(t), γ) / (SNR(t) + 1)
+        This achieves up to 3.4× faster convergence.
         """
         b, c, d, h, w = x_start.shape
         noise = default(noise, lambda: torch.randn_like(x_start))
@@ -132,24 +136,56 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         sqrt_alpha = torch.sqrt(alphas_cumprod).view(-1, 1, 1, 1, 1)
         sqrt_one_minus_alpha = torch.sqrt(1 - alphas_cumprod).view(-1, 1, 1, 1, 1)
         v_target = sqrt_alpha * noise - sqrt_one_minus_alpha * x_start
-        loss = F.mse_loss(v_pred, v_target)
+        # Per-sample MSE (reduce over spatial dims, keep batch dim)
+        per_sample_loss = F.mse_loss(v_pred, v_target, reduction='none').mean(dim=[1, 2, 3, 4])  # [B]
+        # Min-SNR-γ weighting (Hang et al., ICCV 2023)
+        if self.snr_gamma > 0:
+            # SNR(t) = α_t / (1 - α_t), clamped to avoid div-by-zero at t=T
+            snr = alphas_cumprod / (1.0 - alphas_cumprod + 1e-8)  # [B]
+            # For v-prediction: weight = min(SNR, γ) / (SNR + 1)
+            clamped_snr = torch.clamp(snr, max=self.snr_gamma)
+            min_snr_weight = clamped_snr / (snr + 1.0)  # [B]
+            loss = (min_snr_weight * per_sample_loss).mean()
+        else:
+            loss = per_sample_loss.mean()
         with torch.no_grad():
             eps_from_v = sqrt_alpha * v_pred + sqrt_one_minus_alpha * x_noisy
             x0_from_v = sqrt_alpha * x_noisy - sqrt_one_minus_alpha * v_pred
             self._last_loss_v = loss.detach().item()
             self._last_loss_eps = F.mse_loss(eps_from_v, noise).item()
             self._last_loss_x0 = F.mse_loss(x0_from_v, x_start).item()
+            if self.snr_gamma > 0:
+                self._last_snr_weight_mean = min_snr_weight.mean().item()
         return loss
+
+    def _sample_timesteps(self, batch_size, device):
+        """
+        Sample timesteps using logit-normal distribution (Esser et al., SD3 2024).
+        
+        Instead of uniform sampling, this concentrates samples near the critical
+        transition zone (log SNR ≈ 0) where the model needs to learn the most.
+        This avoids wasting compute on trivially easy timesteps.
+        
+        Fallback to uniform sampling if timestep_sampler != 'logit_normal'.
+        """
+        if self.timestep_sampler == 'logit_normal':
+            # Sample from N(mean, std), then sigmoid to get u ∈ (0, 1)
+            u = torch.randn(batch_size, device=device) * self.timestep_std + self.timestep_mean
+            u = torch.sigmoid(u)  # map to (0, 1)
+            t = (u * self.num_timesteps).long().clamp(0, self.num_timesteps - 1)
+        else:
+            t = torch.randint(0, self.num_timesteps, (batch_size,), device=device).long()
+        return t
 
     def forward(self, target_volume, target_id, cond_volumes=None, cond_ids=None, cond_padding_mask=None, *args, **kwargs):
         with torch.no_grad():
             latent_x = self.encode(target_volume)
-        b, c, h, w, d = latent_x.shape
+        b, c, d_lat, h_lat, w_lat = latent_x.shape
         device = latent_x.device
-        assert h == self.latent_size and w == self.latent_size and d == self.latent_depth, \
-            f'latent spatial dims must be ({self.latent_size}, {self.latent_size}, {self.latent_depth}), got ({h}, {w}, {d})'
+        assert d_lat == self.latent_depth and h_lat == self.latent_size and w_lat == self.latent_size, \
+            f'latent spatial dims must be ({self.latent_depth}, {self.latent_size}, {self.latent_size}), got ({d_lat}, {h_lat}, {w_lat})'
         context, context_mask, num_active_conds = self._prepare_context(cond_volumes, cond_ids, cond_padding_mask)
-        t = torch.randint(0, self.num_timesteps, (b,), device=device).long()
+        t = self._sample_timesteps(b, device)
         return self.p_losses(latent_x, t, context=context, context_mask=context_mask, target_id=target_id, *args, **kwargs)
 
     def _v_to_eps_x0(self, x_t, t, v_pred):
@@ -172,7 +208,7 @@ class LatentGaussianDiffusion(GaussianDiffusion):
     @torch.no_grad()
     def sample(self, batch_size=1, target_id=None, cond_volumes=None, cond_ids=None, cond_padding_mask=None):
         context, context_mask, _ = self._prepare_context(cond_volumes, cond_ids, cond_padding_mask)
-        latent_shape = (batch_size, self.channels, self.latent_size, self.latent_size, self.latent_depth)
+        latent_shape = (batch_size, self.channels, self.latent_depth, self.latent_size, self.latent_size)
         device = self.betas.device
         b = batch_size
         img = torch.randn(latent_shape, device=device)
@@ -198,7 +234,7 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         Converts v → (ε, x₀) at each step for the DDIM update rule.
         """
         context, context_mask, _ = self._prepare_context(cond_volumes, cond_ids, cond_padding_mask)
-        latent_shape = (batch_size, self.channels, self.latent_size, self.latent_size, self.latent_depth)
+        latent_shape = (batch_size, self.channels, self.latent_depth, self.latent_size, self.latent_size)
         device = self.betas.device
         # Create DDIM timestep subsequence (evenly spaced, descending)
         ddim_timesteps = np.linspace(0, self.num_timesteps - 1, ddim_steps, dtype=np.int64)
