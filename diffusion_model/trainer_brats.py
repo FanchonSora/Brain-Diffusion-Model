@@ -1,9 +1,3 @@
-#-*- coding:utf-8 -*-
-#
-# Original code is here: https://github.com/lucidrains/denoising-diffusion-pytorch
-#
-
-
 import math
 import copy
 import torch
@@ -13,7 +7,8 @@ from inspect import isfunction
 from functools import partial
 from torch.utils import data
 from pathlib import Path
-from torch.optim import Adam
+from torch.optim import Adam, AdamW
+from torch.optim.lr_scheduler import LambdaLR
 from torchvision import transforms, utils
 from PIL import Image
 import nibabel as nib
@@ -26,7 +21,6 @@ import time
 import os
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning)
-
 try:
     from apex import amp
     APEX_AVAILABLE = True
@@ -63,8 +57,6 @@ def loss_backwards(fp16, loss, optimizer, **kwargs):
     else:
         loss.backward(**kwargs)
 
-# small helper modules
-
 class EMA():
     def __init__(self, beta):
         super().__init__()
@@ -79,8 +71,6 @@ class EMA():
         if old is None:
             return new
         return old * self.beta + (1 - self.beta) * new
-
-# gaussian diffusion trainer class
 
 def extract(a, t, x_shape):
     b, *_ = t.shape
@@ -104,6 +94,24 @@ def cosine_beta_schedule(timesteps, s = 0.008):
     betas = 1 - (alphas_cumprod[1:] / alphas_cumprod[:-1])
     return np.clip(betas, a_min = 0, a_max = 0.999)
 
+def enforce_zero_terminal_snr(betas):
+    alphas = 1.0 - betas
+    alphas_cumprod = np.cumprod(alphas)
+    alphas_bar_sqrt = np.sqrt(alphas_cumprod)
+    # Shift so that the last element becomes zero
+    alphas_bar_sqrt_0 = alphas_bar_sqrt[0].copy()
+    alphas_bar_sqrt_T = alphas_bar_sqrt[-1].copy()
+    alphas_bar_sqrt = (
+        (alphas_bar_sqrt - alphas_bar_sqrt_T)
+        / (alphas_bar_sqrt_0 - alphas_bar_sqrt_T)
+    )
+    # Reconstruct betas from shifted sqrt(alpha_bar)
+    alphas_cumprod = alphas_bar_sqrt ** 2
+    alphas = np.zeros_like(alphas_cumprod)
+    alphas[0] = alphas_cumprod[0]
+    alphas[1:] = alphas_cumprod[1:] / alphas_cumprod[:-1]
+    betas = 1.0 - alphas
+    return np.clip(betas, 0.0, 0.999)
 
 class GaussianDiffusion(nn.Module):
     def __init__(
@@ -130,33 +138,29 @@ class GaussianDiffusion(nn.Module):
         self.with_pairwised = with_pairwised
         self.apply_bce = apply_bce
         self.lambda_bce = lambda_bce
-
         if exists(betas):
             betas = betas.detach().cpu().numpy() if isinstance(betas, torch.Tensor) else betas
         else:
             betas = cosine_beta_schedule(timesteps)
-
+        # Enforce zero terminal SNR (Lin et al., WACV 2024)
+        # This ensures alpha_bar_T = 0, eliminating train-test mismatch
+        betas = enforce_zero_terminal_snr(betas)
         alphas = 1. - betas
         alphas_cumprod = np.cumprod(alphas, axis=0)
         alphas_cumprod_prev = np.append(1., alphas_cumprod[:-1])
-
         timesteps, = betas.shape
         self.num_timesteps = int(timesteps)
         self.loss_type = loss_type
-
         to_torch = partial(torch.tensor, dtype=torch.float32)
-
         self.register_buffer('betas', to_torch(betas))
         self.register_buffer('alphas_cumprod', to_torch(alphas_cumprod))
         self.register_buffer('alphas_cumprod_prev', to_torch(alphas_cumprod_prev))
-
         # calculations for diffusion q(x_t | x_{t-1}) and others
         self.register_buffer('sqrt_alphas_cumprod', to_torch(np.sqrt(alphas_cumprod)))
         self.register_buffer('sqrt_one_minus_alphas_cumprod', to_torch(np.sqrt(1. - alphas_cumprod)))
         self.register_buffer('log_one_minus_alphas_cumprod', to_torch(np.log(1. - alphas_cumprod)))
         self.register_buffer('sqrt_recip_alphas_cumprod', to_torch(np.sqrt(1. / alphas_cumprod)))
         self.register_buffer('sqrt_recipm1_alphas_cumprod', to_torch(np.sqrt(1. / alphas_cumprod - 1)))
-
         # calculations for posterior q(x_{t-1} | x_t, x_0)
         posterior_variance = betas * (1. - alphas_cumprod_prev) / (1. - alphas_cumprod)
         # above: equal to 1. / (1. / (1. - alpha_cumprod_tm1) + alpha_t / beta_t)
@@ -311,7 +315,11 @@ class Trainer(object):
         save_and_sample_every = 1000,
         results_folder = './results',
         with_condition = False,
-        with_pairwised = False):
+        with_pairwised = False,
+        warmup_steps = 0,
+        min_lr_ratio = 0.01,
+        weight_decay = 0.01,
+        max_grad_norm = 1.0):
         super().__init__()
         self.model = diffusion_model
         self.ema = EMA(ema_decay)
@@ -326,11 +334,41 @@ class Trainer(object):
         self.depth_size = depth_size
         self.gradient_accumulate_every = gradient_accumulate_every
         self.train_num_steps = train_num_steps
+        self.max_grad_norm = max_grad_norm
 
         self.ds = dataset
         self.dl = cycle(data.DataLoader(self.ds, batch_size = train_batch_size, shuffle=True, num_workers=2, pin_memory=True))
-        self.opt = Adam(diffusion_model.parameters(), lr=train_lr)
+        # Parameter-group weight decay: exclude attention/embedding/gating params
+        # These parameters need to learn freely without L2 regularization pulling
+        # them toward zero, which would kill cross-attention and modality conditioning.
+        no_decay_keywords = [
+            'modality_emb', 'target_modality_emb', 'gate_mlp',
+            'to_q', 'to_k', 'to_v', 'proj_out', 'context_proj',
+            'norm_kv', 'bias',
+        ]
+        params_decay = [
+            p for n, p in diffusion_model.named_parameters()
+            if p.requires_grad and not any(nd in n for nd in no_decay_keywords)
+        ]
+        params_no_decay = [
+            p for n, p in diffusion_model.named_parameters()
+            if p.requires_grad and any(nd in n for nd in no_decay_keywords)
+        ]
+        self.opt = AdamW([
+            {'params': params_decay, 'weight_decay': weight_decay},
+            {'params': params_no_decay, 'weight_decay': 0.0},
+        ], lr=train_lr)
         self.train_lr = train_lr
+
+        # LR Scheduler: linear warmup + cosine annealing
+        self.scheduler = None
+        if warmup_steps > 0:
+            def lr_lambda(current_step):
+                if current_step < warmup_steps:
+                    return float(current_step) / float(max(1, warmup_steps))
+                progress = float(current_step - warmup_steps) / float(max(1, train_num_steps - warmup_steps))
+                return max(min_lr_ratio, 0.5 * (1.0 + math.cos(math.pi * progress)))
+            self.scheduler = LambdaLR(self.opt, lr_lambda)
         self.train_batch_size = train_batch_size
         self.with_condition = with_condition
 
@@ -374,8 +412,11 @@ class Trainer(object):
         data = {
             'step': self.step,
             'model': self.model.state_dict(),
-            'ema': self.ema_model.state_dict()
+            'ema': self.ema_model.state_dict(),
+            'opt': self.opt.state_dict()
         }
+        if self.scheduler is not None:
+            data['scheduler'] = self.scheduler.state_dict()
         torch.save(data, str(self.results_folder/ f'model/model-{milestone}.pt'))
 
     def load(self, milestone):
@@ -384,6 +425,17 @@ class Trainer(object):
         self.step = data['step']
         self.model.load_state_dict(data['model'])
         self.ema_model.load_state_dict(data['ema'])
+        if 'opt' in data:
+            try:
+                self.opt.load_state_dict(data['opt'])
+            except (ValueError, KeyError) as e:
+                print(f"[WARN] Could not restore optimizer state (likely param group change): {e}")
+                print("[WARN] Optimizer will restart with fresh momentum. This is expected after architecture/config changes.")
+        if 'scheduler' in data and self.scheduler is not None:
+            try:
+                self.scheduler.load_state_dict(data['scheduler'])
+            except Exception as e:
+                print(f"[WARN] Could not restore scheduler state: {e}")
 
     def train(self):
         backwards = partial(loss_backwards, self.fp16)
@@ -409,6 +461,14 @@ class Trainer(object):
             average_loss = np.mean(accumulated_loss)
             end_time = time.time()
             self.writer.add_scalar("training_loss", average_loss, self.step)
+
+            # Gradient clipping (standard in DDPM, Imagen, SDXL)
+            # Prevents exploding gradients from high-noise timesteps
+            if self.max_grad_norm > 0:
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(), self.max_grad_norm
+                ).item()
+                self.writer.add_scalar("grad_norm", grad_norm, self.step)
 
             self.opt.step()
             self.opt.zero_grad()

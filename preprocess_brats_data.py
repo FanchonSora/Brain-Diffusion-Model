@@ -1,4 +1,3 @@
-# +
 import argparse
 import glob
 import numpy as np
@@ -50,10 +49,8 @@ def preprocess_seg(t1, seg_path, affine):
 def main():
     args = parse_args()
     output_dirs = create_dirs(args.output_dir)
-
     modalities = ["t1", "t1ce", "t2", "flair", "seg"]
     data_lists = {modality: load_data_list(args.data_dir, modality, False) for modality in modalities}
-    
     # Preprocess and crop
     for idx in tqdm(range(len(data_lists["t1"]))):
         img_names = {modality: os.path.basename(data_lists[modality][idx]) for modality in modalities}
@@ -67,15 +64,12 @@ def main():
         transform = tio.CropOrPad((192, 192, 144))
         subject = transform(subject)
         preprocess_and_save(subject, output_dirs, img_names)
-    
     # Update the path to the output directory where the preprocessed images are saved
     data_lists = {modality: load_data_list(args.output_dir, modality, True) for modality in modalities}
-    
     # Preprocess mask separately
     for t1_path, seg_path in tqdm(zip(data_lists["t1"], data_lists["seg"])):
         preprocess_seg(t1_path, seg_path, nib.load(seg_path).affine)
-
-    print("COMPLETE!")
+        
 if __name__ == "__main__":
     main()
 

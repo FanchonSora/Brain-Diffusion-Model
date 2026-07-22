@@ -1,8 +1,4 @@
-#-*- coding:utf-8 -*-
-#
 # *Main part of the code is adopted from the following repository: https://github.com/lucidrains/denoising-diffusion-pytorch
-
-
 import math
 import matplotlib.pyplot as plt
 import copy
