@@ -13,6 +13,7 @@ import datetime
 from skimage.metrics import structural_similarity
 from generative.networks.nets import AutoencoderKL
 from dataset_unified_latent import build_unified_dataloader, ALL_MODALITIES, MODALITY_TO_ID, to_storage_layout
+from dataset_precomputed import build_precomputed_dataloader
 from diffusion_model.latent_trainer import LatentGaussianDiffusion
 from diffusion_model.unet_brats import create_unified_model
 from diffusion_model.trainer_brats import Trainer, loss_backwards
@@ -62,13 +63,15 @@ class UnifiedTrainer(Trainer):
     """
     Trainer for Prompt-Guided Adaptive Cross-Attention model.
     Supports periodic validation on the validation split.
+    Supports both pixel-space and pre-computed latent training modes.
     """
     def __init__(self, modalities, val_dataloader=None, validate_every=10000,
-                 val_num_cases=10, *args, **kwargs):
+                 val_num_cases=10, use_precomputed=False, *args, **kwargs):
         self.modalities = modalities
         self.val_dl = val_dataloader
         self.validate_every = validate_every
         self.val_num_cases = val_num_cases
+        self.use_precomputed = use_precomputed
         super().__init__(*args, **kwargs)
 
         # Create output folders for all modalities
@@ -226,39 +229,67 @@ class UnifiedTrainer(Trainer):
             "1_dropped": 0,
             "2_dropped": 0,
         }
+        grad_norm_ema = 1.0  # Initial estimate
+        grad_norm_alpha = 0.99  # EMA decay for grad norm tracking
+        spike_threshold = 5.0  # Skip update if grad_norm > threshold * EMA
 
         try:
             while self.step < self.train_num_steps:
                 accumulated_loss = []
                 for i in range(self.gradient_accumulate_every):
                     data = next(self.dl)
-                    
-                    target_volume = data['target_volume'].cuda()       # [B, 1, D, H, W]
-                    target_id = data['target_id'].cuda()               # [B]
-                    cond_volumes = data['cond_volumes'].cuda()         # [B, K, D, H, W]
-                    cond_ids = data['cond_ids'].cuda()                 # [B, K]
-                    cond_padding_mask = data['cond_padding_mask'].cuda() # [B, K] bool
-                    cond_mask = data['cond_mask']                      # [B, 3]
 
-                    # Update missing cases stats
-                    for mask in cond_mask:
-                        dropped = 3 - int(mask.sum().item())
-                        if f"{dropped}_dropped" in missing_case_stats:
-                            missing_case_stats[f"{dropped}_dropped"] += 1
+                    if self.use_precomputed:
+                        # Pre-computed latent mode: data already in latent space
+                        target_latent = data['target_latent'].cuda()      # [B, C, D', H', W']
+                        target_id = data['target_id'].cuda()              # [B]
+                        cond_latents = data['cond_latents'].cuda()        # [B, K, C, D', H', W']
+                        cond_ids = data['cond_ids'].cuda()                # [B, K]
+                        cond_padding_mask = data['cond_padding_mask'].cuda() # [B, K] bool
+                        cond_mask = data['cond_mask']                     # [B, 3]
 
-                    loss = self.model(
-                        target_volume=target_volume,
-                        target_id=target_id,
-                        cond_volumes=cond_volumes,
-                        cond_ids=cond_ids,
-                        cond_padding_mask=cond_padding_mask,
-                    )
+                        # Update missing cases stats
+                        for mask in cond_mask:
+                            dropped = 3 - int(mask.sum().item())
+                            if f"{dropped}_dropped" in missing_case_stats:
+                                missing_case_stats[f"{dropped}_dropped"] += 1
+
+                        loss = self.model.forward_precomputed(
+                            target_latent=target_latent,
+                            target_id=target_id,
+                            cond_latents=cond_latents,
+                            cond_ids=cond_ids,
+                            cond_padding_mask=cond_padding_mask,
+                        )
+                    else:
+                        # Original pixel-space mode
+                        target_volume = data['target_volume'].cuda()       # [B, 1, D, H, W]
+                        target_id = data['target_id'].cuda()               # [B]
+                        cond_volumes = data['cond_volumes'].cuda()         # [B, K, D, H, W]
+                        cond_ids = data['cond_ids'].cuda()                 # [B, K]
+                        cond_padding_mask = data['cond_padding_mask'].cuda() # [B, K] bool
+                        cond_mask = data['cond_mask']                      # [B, 3]
+
+                        # Update missing cases stats
+                        for mask in cond_mask:
+                            dropped = 3 - int(mask.sum().item())
+                            if f"{dropped}_dropped" in missing_case_stats:
+                                missing_case_stats[f"{dropped}_dropped"] += 1
+
+                        loss = self.model(
+                            target_volume=target_volume,
+                            target_id=target_id,
+                            cond_volumes=cond_volumes,
+                            cond_ids=cond_ids,
+                            cond_padding_mask=cond_padding_mask,
+                        )
                     # p_losses already returns a mean over the batch, so we only need to
-                    # scale by the gradient accumulation factor, not by batch size again.
+                    # scale by the gradient accumulation factor, not by batch size 
+                    true_loss_val = loss.item()
                     loss = loss / self.gradient_accumulate_every
-                    print(f'{self.step}: {loss.item()}')
+                    print(f'{self.step}: {true_loss_val}')
                     backwards(loss, self.opt)
-                    accumulated_loss.append(loss.item())
+                    accumulated_loss.append(true_loss_val)
                     
                 average_loss = np.mean(accumulated_loss)
                 self.writer.add_scalar("training_loss", average_loss, self.step)
@@ -276,6 +307,20 @@ class UnifiedTrainer(Trainer):
                         self.model.parameters(), self.max_grad_norm
                     ).item()
                     self.writer.add_scalar("grad_norm", grad_norm, self.step)
+                    
+                    # Gradient spike detection: skip update if grad_norm spikes
+                    if grad_norm > spike_threshold * grad_norm_ema and grad_norm > 10.0 and self.step > 100:
+                        print(f'[SPIKE] step {self.step}: grad_norm={grad_norm:.2f} >> EMA={grad_norm_ema:.2f}, skipping update')
+                        self.opt.zero_grad()
+                        self.writer.add_scalar("grad_spike_skipped", 1.0, self.step)
+                        # Smoothly allow EMA to rise so it doesn't get deadlocked
+                        grad_norm_ema = grad_norm_alpha * grad_norm_ema + (1 - grad_norm_alpha) * (spike_threshold * grad_norm_ema)
+                        self.step += 1
+                        continue
+                    
+                    # Update grad_norm EMA
+                    grad_norm_ema = grad_norm_alpha * grad_norm_ema + (1 - grad_norm_alpha) * grad_norm
+                
                 self.opt.step()
                 self.opt.zero_grad()
                 
@@ -302,10 +347,16 @@ class UnifiedTrainer(Trainer):
                     affine = ref.affine if ref else np.eye(4)
                     
                     # Use the first sample in the batch
-                    cond_volumes = val_data['cond_volumes'][0:1].cuda()
                     cond_ids = val_data['cond_ids'][0:1].cuda()
                     cond_padding_mask = val_data['cond_padding_mask'][0:1].cuda()
                     
+                    if self.use_precomputed:
+                        cond_volumes = None
+                        cond_latents = val_data['cond_latents'][0:1].cuda()
+                    else:
+                        cond_volumes = val_data['cond_volumes'][0:1].cuda()
+                        cond_latents = None
+                        
                     for mod_idx, mod in enumerate(self.modalities):
                         # For visualization, generate each modality given the conditions
                         tgt_id = torch.tensor([mod_idx], dtype=torch.long, device="cuda")
@@ -314,6 +365,7 @@ class UnifiedTrainer(Trainer):
                             batch_size=1,
                             target_id=tgt_id,
                             cond_volumes=cond_volumes,
+                            cond_latents=cond_latents,
                             cond_ids=cond_ids,
                             cond_padding_mask=cond_padding_mask,
                             ddim_steps=50,
@@ -450,6 +502,14 @@ def main():
     parser.add_argument('--shift_factor', type=float, default=0.0,
                         help='Latent shift factor (mean). If scale_factor=0, this is also auto-computed.')
 
+    # Pre-computed latents
+    parser.add_argument('--use_precomputed', action='store_true',
+                        help='Use pre-computed latent representations instead of encoding on-the-fly')
+    parser.add_argument('--precomputed_dir', type=str, default='dataset/brats2021/latents_precomputed',
+                        help='Directory containing pre-computed .pt latent files')
+    parser.add_argument('--gradient_accumulate_every', type=int, default=8,
+                        help='Number of gradient accumulation steps (reduce to 4 with precomputed latents)')
+
     # Dropout configs
     parser.add_argument('--modality_dropout_prob', type=float, default=0.5)
     parser.add_argument('--max_missing', type=int, default=2)
@@ -465,21 +525,37 @@ def main():
     print(f"=== Unified Prompt-Guided Cross-Attention Training ===")
     print(f"Modalities: {ALL_MODALITIES}")
     print(f"Dropout prob={args.modality_dropout_prob}, max_missing={args.max_missing}, min_conditions={args.min_conditions}")
+    print(f"Pre-computed latents: {'ENABLED' if args.use_precomputed else 'DISABLED'}")
+    print(f"Gradient accumulation: {args.gradient_accumulate_every}")
 
     # 1. Dataset & Dataloader (train)
-    dataset, dataloader = build_unified_dataloader(
-        data_root=args.data_root,
-        input_size=args.input_size,
-        depth_size=args.depth_size,
-        batch_size=args.batchsize,
-        num_workers=4,
-        modality_dropout_prob=args.modality_dropout_prob,
-        max_missing=args.max_missing,
-        min_conditions=args.min_conditions,
-        training=True
-    )
+    if args.use_precomputed:
+        print(f'Using pre-computed latents from: {args.precomputed_dir}')
+        dataset, dataloader = build_precomputed_dataloader(
+            latent_dir=args.precomputed_dir,
+            data_root=args.data_root,
+            batch_size=args.batchsize,
+            num_workers=4,
+            modality_dropout_prob=args.modality_dropout_prob,
+            max_missing=args.max_missing,
+            min_conditions=args.min_conditions,
+            training=True,
+            split='train',
+        )
+    else:
+        dataset, dataloader = build_unified_dataloader(
+            data_root=args.data_root,
+            input_size=args.input_size,
+            depth_size=args.depth_size,
+            batch_size=args.batchsize,
+            num_workers=4,
+            modality_dropout_prob=args.modality_dropout_prob,
+            max_missing=args.max_missing,
+            min_conditions=args.min_conditions,
+            training=True
+        )
 
-    # 1b. Validation dataset & dataloader (no dropout, full conditions)
+    # 1b. Validation dataset & dataloader (always pixel-space for proper metrics)
     val_dataloader = None
     if args.validate_every > 0:
         _, val_dataloader = build_unified_dataloader(
@@ -527,7 +603,27 @@ def main():
         raise ValueError(f"Input size/depth must be divisible by downsample factor {downsample_factor}")
 
     # Compute scale_factor and shift_factor from AE latent statistics
-    if args.scale_factor > 0:
+    if args.use_precomputed:
+        # When using precomputed latents, scale/shift are already applied.
+        # Load from the precomputed metadata or scale_factor.json
+        sf_json = os.path.join(args.precomputed_dir, 'metadata.json')
+        if os.path.exists(sf_json):
+            with open(sf_json, 'r') as f:
+                meta = json.load(f)
+            scale_factor = meta['scale_factor']
+            shift_factor = meta['shift_factor']
+        elif args.scale_factor > 0:
+            scale_factor = args.scale_factor
+            shift_factor = args.shift_factor
+        else:
+            # Fallback: load from results_folder
+            sf_path = os.path.join(args.results_folder, 'scale_factor.json')
+            with open(sf_path, 'r') as f:
+                sf_data = json.load(f)
+            scale_factor = sf_data['scale_factor']
+            shift_factor = sf_data['shift_factor']
+        print(f"Using pre-computed latents with scale_factor: {scale_factor:.6f}, shift_factor: {shift_factor:.6f}")
+    elif args.scale_factor > 0:
         scale_factor = args.scale_factor
         shift_factor = args.shift_factor
         print(f"Using user-specified scale_factor: {scale_factor:.6f}, shift_factor: {shift_factor:.6f}")
@@ -541,22 +637,21 @@ def main():
     with open(sf_path, 'w') as f:
         json.dump({'shift_factor': shift_factor, 'scale_factor': scale_factor}, f, indent=4)
     print(f"shift_factor={shift_factor:.6f}, scale_factor={scale_factor:.6f} saved to {sf_path}")
-
     # 4. UNet Model
     unet = create_unified_model(
         image_size=latent_size,
-        num_channels=128,
+        num_channels=160,             # 128 → 160 for more capacity (~1.95x)
         num_res_blocks=2,
         in_channels=ld,
         out_channels=ld,
-        context_dim=128,       # Projected context dimension (was 4, far too small)
+        context_dim=256,              # 128 → 256 (richer context representation)
         use_fp16=False,
-        attention_resolutions="12",  # Enable self-attention at ds=4 (spatial 12x12x9)
-        num_head_channels=64,         # Multi-head attention: 8 heads at bottleneck
-        use_mamba=False,              # Standard cross-attention for better context capture
-        use_gating=True,              # Modality importance gating
+        attention_resolutions="12",   # Self-attention + cross-attention at bottleneck
+        num_head_channels=64,
+        use_mamba=False,
+        use_gating=True,
+        use_scale_shift_norm=True,    # FiLM conditioning in ResBlocks
     ).cuda()
-
     # 5. Diffusion
     diffusion = LatentGaussianDiffusion(
         denoise_fn=unet,
@@ -565,21 +660,33 @@ def main():
         latent_depth=latent_depth,
         scale_factor=scale_factor,
         shift_factor=shift_factor,
-        context_proj_dim=128,   # Project 4D latent tokens → 128D for cross-attention
-        snr_gamma=5.0,          # Min-SNR-γ weighting (Hang et al., ICCV 2023)
-        timestep_sampler='logit_normal',  # Logit-normal sampling (Esser et al., SD3 2024)
+        context_proj_dim=256,   # 128 → 256 to match richer context
+        snr_gamma=5.0,          # Enable Min-SNR-γ for balanced timestep weighting
+        timestep_sampler='logit_normal',
         timestep_mean=0.0,
         timestep_std=1.0,
         image_size=args.input_size,
         depth_size=args.depth_size,
         channels=ld,
         timesteps=args.timesteps,
-        loss_type='l2',         # V-prediction with MSE loss
+        loss_type='l2',
         with_condition=True,
     ).cuda()
-
-    # 5b. Sanity check before training
-    sanity_check_training_inputs(dataset, dataloader, args.input_size, args.depth_size)
+    # 5b. Sanity check before training (only for pixel-space mode)
+    if not args.use_precomputed:
+        sanity_check_training_inputs(dataset, dataloader, args.input_size, args.depth_size)
+    else:
+        sample = next(iter(dataloader))
+        tl = sample['target_latent']
+        cl = sample['cond_latents']
+        print(f"[SANITY] Pre-computed latent batch shapes OK:")
+        print(f"  target_latent: {tuple(tl.shape)}")
+        print(f"  cond_latents: {tuple(cl.shape)}")
+        print(f"  cond_ids: {tuple(sample['cond_ids'].shape)}")
+        print(f"  cond_padding_mask: {tuple(sample['cond_padding_mask'].shape)}")
+        assert tl.shape[1] == ld, f"target latent channels must be {ld}, got {tl.shape[1]}"
+        assert tl.shape[2] == latent_depth, f"target latent depth must be {latent_depth}, got {tl.shape[2]}"
+        assert tl.shape[3] == latent_size, f"target latent H must be {latent_size}, got {tl.shape[3]}"
 
     # 6. Trainer
     trainer = UnifiedTrainer(
@@ -587,6 +694,7 @@ def main():
         val_dataloader=val_dataloader,
         validate_every=args.validate_every,
         val_num_cases=args.val_num_cases,
+        use_precomputed=args.use_precomputed,
         diffusion_model=diffusion,
         dataset=dataset,
         image_size=args.input_size,
@@ -594,23 +702,24 @@ def main():
         train_batch_size=args.batchsize,
         train_lr=args.train_lr,
         train_num_steps=args.epochs,
-        gradient_accumulate_every=8, 
+        gradient_accumulate_every=args.gradient_accumulate_every,
         fp16=False,
         save_and_sample_every=args.save_and_sample_every,
         results_folder=args.results_folder,
         with_condition=True,
-        warmup_steps=1000,            # Linear warmup for 1000 steps
-        min_lr_ratio=0.01,            # Cosine decay to 1% of base LR
-        ema_decay=0.9999,             # Slow EMA update (standard for diffusion, cf. DDPM)
-        weight_decay=1e-4,            # Reduced from 1e-3; cross-attn params excluded entirely
-        max_grad_norm=1.0,            # Gradient clipping (standard in DDPM/Imagen/SDXL)
+        warmup_steps=2000,
+        min_lr_ratio=0.01,
+        ema_decay=0.9999,
+        update_ema_every=1,
+        step_start_ema=100,           
+        weight_decay=1e-4,
+        max_grad_norm=1.0,
     )
     def cycle(dl):
         while True:
             for data in dl:
                 yield data
     trainer.dl = cycle(dataloader)
-
     # 7. Train
     if args.resume_milestone is None:
         import glob
@@ -625,21 +734,24 @@ def main():
                     val = match.group(1)
                     if val != 'latest_interrupt':
                         milestones.append(int(val))
-            
-            # Prefer latest_interrupt if it's the only one or most recent (though we can't easily know if it's most recent)
-            # Let's just pick the max integer milestone, or 'latest_interrupt' if no integer ones exist.
             if milestones:
                 args.resume_milestone = str(max(milestones))
             elif os.path.exists(os.path.join(model_dir, 'model-latest_interrupt.pt')):
                 args.resume_milestone = 'latest_interrupt'
-
+            elif os.path.exists(os.path.join(model_dir, 'model-best_val.pt')):
+                args.resume_milestone = 'best_val'
     if args.resume_milestone is not None:
         try:
             trainer.load(args.resume_milestone)
             print(f"Resumed from milestone {args.resume_milestone}, starting at step {trainer.step}")
+            for pg in trainer.opt.param_groups:
+                pg['lr'] = args.train_lr
+            if trainer.scheduler is not None:
+                for _ in range(trainer.step):
+                    trainer.scheduler.step()
+            print(f"  Optimizer LR overridden to {args.train_lr}")
         except Exception as e:
             print(f"Failed to load milestone {args.resume_milestone}: {e}")
-            
     trainer.train()
 
 if __name__ == '__main__':

@@ -24,10 +24,14 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         self.autoencoder.eval()
         latent_channels = self.autoencoder.latent_channels if hasattr(self.autoencoder, 'latent_channels') else 4
         self.modality_emb = ModalityEmbedding(num_modalities=4, embed_dim=latent_channels)
-        self.context_pool_conv = nn.Sequential(
+        self.context_pool = nn.Sequential(
             conv_nd(3, latent_channels, latent_channels, kernel_size=3, stride=2, padding=1),
             nn.GroupNorm(min(32, latent_channels), latent_channels),
             nn.SiLU(),
+            conv_nd(3, latent_channels, latent_channels, kernel_size=3, stride=2, padding=1),
+            nn.GroupNorm(min(32, latent_channels), latent_channels),
+            nn.SiLU(),
+            nn.AdaptiveAvgPool3d((8, 8, 8)),  # Fixed output: 512 tokens per modality
         )
         if context_proj_dim is not None and context_proj_dim != latent_channels:
             self.context_proj = nn.Sequential(
@@ -71,7 +75,7 @@ class LatentGaussianDiffusion(GaussianDiffusion):
     def _prepare_context(self, cond_volumes, cond_ids, cond_padding_mask):
         """
         Prepare context tokens and mask for cross-attention.
-        cond_volumes: [B, K, D, H, W]
+        cond_volumes: [B, K, D, H, W] — pixel-space condition volumes
         cond_ids: [B, K]
         cond_padding_mask: [B, K] boolean
         
@@ -88,6 +92,30 @@ class LatentGaussianDiffusion(GaussianDiffusion):
             latent_c = self.encode(x_in)  # [B*K, C_lat, d, h, w]
         _, C_lat, h, w, d = latent_c.shape
         latent_c = latent_c.view(B, K, C_lat, h, w, d)
+        return self._context_from_latent(latent_c, cond_ids, cond_padding_mask)
+
+    def _prepare_context_from_latents(self, cond_latents, cond_ids, cond_padding_mask):
+        """
+        Prepare context from PRE-COMPUTED latent tensors (skip AE encoding).
+        cond_latents: [B, K, C_lat, D', H', W'] — already encoded + scaled latents
+        cond_ids: [B, K]
+        cond_padding_mask: [B, K] boolean
+        
+        Returns: same as _prepare_context
+        """
+        if cond_latents is None or cond_latents.shape[1] == 0:
+            return None, None, 0
+        # cond_latents is already [B, K, C_lat, D', H', W']
+        return self._context_from_latent(cond_latents, cond_ids, cond_padding_mask)
+
+    def _context_from_latent(self, latent_c, cond_ids, cond_padding_mask):
+        """
+        Shared logic: apply modality embedding, pooling, projection to latent conditions.
+        latent_c: [B, K, C_lat, d, h, w] — latent-space condition features
+        cond_ids: [B, K]
+        cond_padding_mask: [B, K]
+        """
+        B, K, C_lat = latent_c.shape[:3]
         safe_cond_ids = torch.clamp(cond_ids, min=0)
         latents_with_emb = []
         for k in range(K):
@@ -95,14 +123,14 @@ class LatentGaussianDiffusion(GaussianDiffusion):
             latent_k_emb = self.modality_emb(latent_k, safe_cond_ids[:, k])
             latents_with_emb.append(latent_k_emb)
         latent_c = torch.stack(latents_with_emb, dim=1) # [B, K, C_lat, h, w, d]
-        # Pools from 48×48×36 → 24×24×18 = 10,368 tokens per modality
+        # Aggressive pooling: 48×48×36 → 8×8×8 = 512 tokens per modality
         pooled = []
         for k in range(K):
             lk = latent_c[:, k]  # [B, C_lat, h, w, d]
-            lk = self.context_pool_conv(lk)  # [B, C_lat, h', w', d']
+            lk = self.context_pool(lk)  # [B, C_lat, 8, 8, 8]
             pooled.append(lk)
         latent_c = torch.stack(pooled, dim=1)
-        _, _, h, w, d = latent_c[:, 0].shape 
+        _, _, h, w, d = latent_c[:, 0].shape  # h=w=d=8
         # [B, K, C_lat, h, w, d] -> [B, K*h*w*d, C_lat]
         latent_c_flat = latent_c.view(B, K, C_lat, -1).transpose(2, 3).contiguous()
         latent_c_flat = latent_c_flat.view(B, K * h * w * d, C_lat)
@@ -188,6 +216,26 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         t = self._sample_timesteps(b, device)
         return self.p_losses(latent_x, t, context=context, context_mask=context_mask, target_id=target_id, *args, **kwargs)
 
+    def forward_precomputed(self, target_latent, target_id, cond_latents=None, cond_ids=None, cond_padding_mask=None, *args, **kwargs):
+        """
+        Forward pass using pre-computed latents (skip AE encoding entirely).
+        
+        Args:
+            target_latent: [B, C, D', H', W'] — already encoded + scaled target
+            target_id: [B] — target modality ID
+            cond_latents: [B, K, C, D', H', W'] — already encoded + scaled conditions
+            cond_ids: [B, K] — condition modality IDs
+            cond_padding_mask: [B, K] — True for valid conditions
+        """
+        latent_x = target_latent  # Already in latent space
+        b, c, d_lat, h_lat, w_lat = latent_x.shape
+        device = latent_x.device
+        assert d_lat == self.latent_depth and h_lat == self.latent_size and w_lat == self.latent_size, \
+            f'latent spatial dims must be ({self.latent_depth}, {self.latent_size}, {self.latent_size}), got ({d_lat}, {h_lat}, {w_lat})'
+        context, context_mask, num_active_conds = self._prepare_context_from_latents(cond_latents, cond_ids, cond_padding_mask)
+        t = self._sample_timesteps(b, device)
+        return self.p_losses(latent_x, t, context=context, context_mask=context_mask, target_id=target_id, *args, **kwargs)
+
     def _v_to_eps_x0(self, x_t, t, v_pred):
         """Convert v-prediction to epsilon and x₀ predictions."""
         alphas_cumprod = self.alphas_cumprod.to(t.device)
@@ -201,7 +249,7 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         v_pred = self.denoise_fn(x, t, context=context, context_mask=context_mask, target_id=target_id)
         _, x_recon = self._v_to_eps_x0(x, t, v_pred)
         if clip_denoised:
-            x_recon.clamp_(-1., 1.)
+            pass
         model_mean, posterior_variance, posterior_log_variance = self.q_posterior(x_start=x_recon, x_t=x, t=t)
         return model_mean, posterior_variance, posterior_log_variance
 
@@ -227,13 +275,16 @@ class LatentGaussianDiffusion(GaussianDiffusion):
         return image_samples
 
     @torch.no_grad()
-    def ddim_sample(self, batch_size=1, target_id=None, cond_volumes=None, cond_ids=None,
+    def ddim_sample(self, batch_size=1, target_id=None, cond_volumes=None, cond_latents=None, cond_ids=None,
                     cond_padding_mask=None, ddim_steps=50, eta=0.0):
         """
         DDIM sampling with v-prediction.
         Converts v → (ε, x₀) at each step for the DDIM update rule.
         """
-        context, context_mask, _ = self._prepare_context(cond_volumes, cond_ids, cond_padding_mask)
+        if cond_latents is not None:
+            context, context_mask, _ = self._prepare_context_from_latents(cond_latents, cond_ids, cond_padding_mask)
+        else:
+            context, context_mask, _ = self._prepare_context(cond_volumes, cond_ids, cond_padding_mask)
         latent_shape = (batch_size, self.channels, self.latent_depth, self.latent_size, self.latent_size)
         device = self.betas.device
         # Create DDIM timestep subsequence (evenly spaced, descending)
@@ -253,16 +304,16 @@ class LatentGaussianDiffusion(GaussianDiffusion):
             sqrt_alpha_t = torch.sqrt(alpha_t)
             sqrt_one_minus_alpha_t = torch.sqrt(1 - alpha_t)
             x0_pred = sqrt_alpha_t * img - sqrt_one_minus_alpha_t * v_pred
-            x0_pred = torch.clamp(x0_pred, -1.0, 1.0)
             eps_pred = sqrt_one_minus_alpha_t * img + sqrt_alpha_t * v_pred
             if i < len(ddim_timesteps) - 1:
                 alpha_t_prev = alphas_cumprod[int(ddim_timesteps[i + 1])]
             else:
                 alpha_t_prev = torch.tensor(1.0, device=device)
             # DDIM update using recovered ε and x₀
-            sigma_sq = (1 - alpha_t_prev) / (1 - alpha_t) * (1 - alpha_t / alpha_t_prev)
+            denom = torch.clamp(1 - alpha_t, min=1e-12)
+            sigma_sq = (1 - alpha_t_prev) / denom * (1 - alpha_t / alpha_t_prev)
             sigma = eta * torch.sqrt(torch.clamp(sigma_sq, min=0.0))
-            dir_xt = torch.sqrt(torch.clamp(1 - alpha_t_prev - sigma**2, min=0)) * eps_pred
+            dir_xt = torch.sqrt(torch.clamp(1 - alpha_t_prev - sigma**2, min=0.0)) * eps_pred
             noise = torch.randn_like(img) if (eta > 0 and i < len(ddim_timesteps) - 1) else 0
             
             img = torch.sqrt(alpha_t_prev) * x0_pred + dir_xt + sigma * noise

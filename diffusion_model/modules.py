@@ -608,60 +608,6 @@ class AdaptiveCrossAttentionBlock(CrossAttentionEnabled):
         ctx_normed = self.norm_kv(context)
         k = self.to_k(ctx_normed)  # [B, L_kv, C]
         v = self.to_v(ctx_normed)  # [B, L_kv, C]
-        # ---- Modality Importance Gating ----
-        if self.use_gating and hasattr(self, 'gate_mlp'):
-            L_kv = v.shape[1]
-            
-            # Compute gating weights for ALL possible modalities
-            q_pooled = q.mean(dim=1)  # [B, C]
-            gate_logits = self.gate_mlp(q_pooled) 
-            if context_mask is not None:
-                valid_counts = context_mask.float().sum(dim=1)  # [B]
-                K_actual = max(1, int(valid_counts.max().item() / max(1, L_kv)) * self.num_modalities)
-                K_inferred = self.num_modalities  # default
-                for k_try in range(1, self.num_modalities + 1):
-                    if L_kv % k_try == 0:
-                        tokens_per = L_kv // k_try
-                        # Check if first tokens_per are all True and pattern repeats
-                        if context_mask.shape[1] >= tokens_per:
-                            first_valid = context_mask[0, :tokens_per].all().item()
-                            if first_valid:
-                                K_inferred = k_try
-                # Use K_inferred for splitting
-                K_actual = K_inferred
-            else:
-                K_actual = self.num_modalities
-            
-            tokens_per_mod = L_kv // max(K_actual, 1)
-            
-            # Only use gate weights for the K active modalities
-            # Select first K gate logits and apply softmax only over those
-            gate_active = gate_logits[:, :K_actual]  # [B, K_actual]
-            gate_weights = th.softmax(gate_active, dim=-1)  # [B, K_actual]
-            
-            # Store for logging/visualization
-            self._last_gate_weights = gate_weights.detach()
-
-            # Build per-token weight vector: [B, L_kv, 1]
-            token_weight_parts = []
-            for m in range(K_actual):
-                w = gate_weights[:, m:m+1]  # [B, 1]
-                # Scale by K_actual so softmax weights (avg ~1/K) don't shrink signal
-                w = (w * K_actual).unsqueeze(1).expand(b, tokens_per_mod, 1)
-                token_weight_parts.append(w)
-            token_weights = th.cat(token_weight_parts, dim=1)  # [B, K_actual*tokens_per_mod, 1]
-
-            # Handle remainder tokens if L_kv not evenly divisible
-            assigned = tokens_per_mod * K_actual
-            if assigned < L_kv:
-                remainder = L_kv - assigned
-                last_w = gate_weights[:, -1:] * K_actual
-                last_w = last_w.unsqueeze(1).expand(b, remainder, 1)
-                token_weights = th.cat([token_weights, last_w], dim=1)
-
-            # Weight value tokens per-modality
-            v = v * token_weights  # [B, L_kv, C]
-
         # ---- Reshape for multi-head attention ----
         # [B, L, C] → [B, num_heads, L, head_dim]
         q = q.view(b, -1, self.num_heads, self.head_dim).transpose(1, 2)
@@ -671,8 +617,7 @@ class AdaptiveCrossAttentionBlock(CrossAttentionEnabled):
         attn_mask = None
         if context_mask is not None:
             # context_mask: [B, L_kv] bool, True = valid
-            # scaled_dot_product_attention expects True to indicate a masked-out position.
-            attn_mask = (~context_mask[:, None, None, :]).bool()  # [B, 1, 1, L_kv]
+            attn_mask = context_mask[:, None, None, :].bool()  # [B, 1, 1, L_kv]
         # ---- Scaled Dot-Product Attention ----
         attn_out = F.scaled_dot_product_attention(
             q, k, v,
@@ -682,8 +627,15 @@ class AdaptiveCrossAttentionBlock(CrossAttentionEnabled):
         # ---- Reshape back ----
         # [B, num_heads, L_q, head_dim] → [B, L_q, C]
         attn_out = attn_out.transpose(1, 2).contiguous().view(b, spatial_len, c)
-        # ---- Output projection + residual ----
+        # ---- Output projection + gating + residual ----
         out = self.proj_out(attn_out)  # [B, L_q, C]
+        # Simplified modality importance gating: sigmoid gate on output
+        if self.use_gating and hasattr(self, 'gate_mlp'):
+            q_pooled = q.transpose(1, 2).contiguous().view(b, spatial_len, c).mean(dim=1)  # [B, C]
+            gate_logits = self.gate_mlp(q_pooled)  # [B, num_modalities]
+            gate_scale = th.sigmoid(gate_logits).mean(dim=-1, keepdim=True)  # [B, 1]
+            out = out * gate_scale.unsqueeze(1)  # [B, L_q, C] * [B, 1, 1]
+            self._last_gate_weights = gate_scale.detach()
         out = out.permute(0, 2, 1).reshape(b, c, *spatial)  # [B, C, D, H, W]
         return x + out
 
